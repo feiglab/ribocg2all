@@ -25,14 +25,24 @@ pip install -r requirements.txt
 2. Download model checkpoint into ribocg2all/weights.
 [🤗 Models on Hugging Face](https://huggingface.co/ambrosehui/ribocg2all_v1)<br>
 
-3. run inference (CLI)
+3. Run inference with CLI
 ```bash
 # Inference
-python backmapping.py 
+python backmapping.py --input "pdb file" or "folder path/" --output_path "output path/" --mode "input representation"
 ```
-4. run with python package
+4. Run inference with python package
  ```python
-import backmapping as 
+from backmapping import run_backmappng
+
+run_backmappng(
+        {
+            "input": "pdb file" or "folder path/",
+            "output": "output path/",
+            "mode": "input representation",
+            "min": False or True
+            "device": "cpu" or "cuda"
+        }
+    )
 ```
 
 ## CG representation available
@@ -44,17 +54,10 @@ import backmapping as
 | NAST (C3') | one-bead | ❌ |
 | Heavy atoms (COM) | one-bead | ✅ |
 | Vfold (P-C4'-N) | three-beads | ✅ |
-| TIS Model (P-S-B) | three-beads | ❌ |
-| Martini | 7-beads | ✅ |
+| Martini | mutliple-beads | ✅ |
 
-## Inference time (305 sample)
-| method | task | device | inference time (s) |
-| --- | --- | --- | ---|
-| ribocg2all | COM ➡️ AA | cpu | - |
-| ribocg2all | Martini ➡️ AA | cpu | - |
-| ABC2A | COM ➡️ AA | cpu | - |
-| Arena | COM ➡️ AA | cpu | - |
-| StruCloze | COM ➡️ AA | cuda | - |
+## update
+* 20251219 - ribocg2all (RNA only)
 
 ## Citing
 ```json
