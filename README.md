@@ -19,22 +19,27 @@ git clone https://github.com/feiglab/ribocg2all.git
 # enter ribocg2all
 cd ribocg2all
 
-# You can build conda env first
-pip install -r requirements.txt
-```
-2. Download model checkpoint into ribocg2all/weights.
-[🤗 Models on Hugging Face](https://huggingface.co/ambrosehui/ribocg2all_v1)<br>
+# create conda env first
+conda create --name ribocg2all python=3.10
+conda activate ribocg2all
 
-3. Run inference with CLI
+# install requirements
+pip install -r requirements.txt
+
+# install psfgen
+conda install conda-forge::psfgen
+```
+2. Run inference with CLI
+* input representation: "com", "p", "o3p", "c4p", "c3p", "pc4pn", "martini"
 ```bash
 # Inference
 python backmapping.py --input "pdb file" or "folder path/" --output_path "output path/" --mode "input representation"
 ```
-4. Run inference with python package
+3. Run inference with python package
  ```python
-from backmapping import run_backmappng
+from backmapping import run_backmapping
 
-run_backmappng(
+run_backmapping(
         {
             "input": "pdb file" or "folder path/",
             "output": "output path/",
@@ -51,7 +56,7 @@ run_backmappng(
 | O3' | one-bead | ✅ |
 | C4' | one-bead | ✅ |
 | YUP (P) | one-bead | ✅ |
-| NAST (C3') | one-bead | ❌ |
+| NAST (C3') | one-bead | ✅ |
 | Heavy atoms (COM) | one-bead | ✅ |
 | Vfold (P-C4'-N) | three-beads | ✅ |
 | Martini | mutliple-beads | ✅ |
