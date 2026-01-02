@@ -50,6 +50,7 @@ run_backmapping(
         }
     )
 ```
+4. You also can run cookbook.ipynb.
 
 ## CG representation available
 | CG representation | CG style | status |
