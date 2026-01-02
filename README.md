@@ -14,6 +14,7 @@ Pull this repository
 ```bash
 git clone https://github.com/feiglab/ribocg2all.git
 ```
+* Notice: this repository only work on **x86 chip**. (psfgen only support x86)
 1. If you just want to run the script, please install require package.
 ```bash
 # enter ribocg2all
@@ -26,7 +27,7 @@ conda activate ribocg2all
 # install requirements
 pip install -r requirements.txt
 
-# install psfgen
+# install dgl and psfgen
 conda install -c dglteam/label/th21_cu121 dgl
 conda install conda-forge::psfgen
 ```
