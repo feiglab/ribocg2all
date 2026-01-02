@@ -1,4 +1,4 @@
-from ribocg2all.cg2martini_ import cg2martini_inference
+from ribocg2all.cg2martini import cg2martini_inference
 from ribocg2all.martini2aa import martini2aa
 import argparse
 import time
@@ -46,17 +46,17 @@ def run_backmapping(get_info: dict):
     #
     # load model
     if mode == "com":
-        model_all2martini = cg2martini_inference("weights/model_fm_rand_com_cos_best_weights.pth", mapping_style = mode, device=device)
+        model_all2martini = cg2martini_inference("weights/model_fm_rand_com_best_weights.pth", mapping_style = mode, device=device)
     elif mode == "c4p":
-        model_all2martini = cg2martini_inference("weights/model_fm_rand_c4p_cos_best_weights.pth", mapping_style = mode, device=device)
+        model_all2martini = cg2martini_inference("weights/model_fm_rand_c4p_best_weights.pth", mapping_style = mode, device=device)
     elif mode == "pc4pn":
         model_all2martini = cg2martini_inference("weights/model_fm_rand_pc4pn_best_weights.pth", mapping_style = mode, device=device)
     elif mode == "p":
-        model_all2martini = cg2martini_inference("weights/model_fm_rand_p_cos_best_weights.pth", mapping_style = mode, device=device)
+        model_all2martini = cg2martini_inference("weights/model_fm_rand_p_best_weights.pth", mapping_style = mode, device=device)
     elif mode == "o3p":
-        model_all2martini = cg2martini_inference("weights/model_fm_rand_o3p_ln_best_weights.pth", mapping_style = mode, device=device)
+        model_all2martini = cg2martini_inference("weights/model_fm_rand_o3p_best_weights.pth", mapping_style = mode, device=device)
     elif mode == "c3p":
-        model_all2martini = cg2martini_inference("weights/model_fm_rand_c3p_cos_best_weights.pth", mapping_style = mode, device=device)
+        model_all2martini = cg2martini_inference("weights/model_fm_rand_c3p_best_weights.pth", mapping_style = mode, device=device)
     else:
         ValueError("Error mode")
     #
@@ -83,101 +83,16 @@ def run_backmapping(get_info: dict):
     print("=" * 30)
 
 if __name__ == "__main__":
-    '''
-    import time
-    time_start = time.time()
-    filename = get_absolute_file_paths_listdir("../aa2martini/martini_model/")
-    #
-    for i in filename:
-        try:
-            new_filename = i.split("/")[-1]
-            print(new_filename)
-            run_backmappng(
-                {
-                    "input": i,
-                    "output": "riboback_martini_runtime/" + new_filename,
-                    "mode": "martini",
-                    "min": False
-                }
-            )
-        except:
-            print(traceback.format_exc())
-            input()
-    time_end = time.time()
-    print(time_end - time_start)
-    '''
-    '''
+   
     run_backmapping(
         {
-            "input": "../aa2martini/com_model_mixture/",
-            "output": "riboback_com_mixture_cos/",
+            "input": "./test_data/4X4P_B_com.pdb",
+            "output": "./",
             "mode": "com",
             "min": False,
             "device": "cpu"
         }
     )
 
-    run_backmapping(
-        {
-            "input": "../aa2martini/p_model_mixture/",
-            "output": "riboback_p_mixture_cos/",
-            "mode": "p",
-            "min": False,
-            "device": "cpu"
-        }
-    )
-
-    run_backmapping(
-        {
-            "input": "../aa2martini/pc4pn_model_mixture/",
-            "output": "./riboback_pc4pn_mixture/",
-            "mode": "pc4pn",
-            "min": False,
-            "device": "cpu"
-        }
-    )
-    
-    run_backmapping(
-        {
-            "input": "../aa2martini/c3p_model_mixture/",
-            "output": "./riboback_c3p_mixture_cos/",
-            "mode": "c3p",
-            "min": False,
-            "device": "cpu"
-        }
-    )
-
-    run_backmapping(
-        {
-            "input": "../aa2martini/c4p_model_mixture/",
-            "output": "./riboback_c4p_mixture_cos/",
-            "mode": "c4p",
-            "min": False,
-            "device": "cpu"
-        }
-    )
-    '''
-    run_backmapping(
-        {
-            "input": "../aa2martini/martini_model_mixture/",
-            "output": "./runtime/",
-            "mode": "martini",
-            "min": False,
-            "device": "cpu"
-        }
-    )
-    '''
-    from pathlib import Path
-    dataset1 = get_absolute_file_paths_listdir('../Arena/arena_pc4pn_mixture/')
-    for i in dataset1:
-        filename = i.split("/")[-1]
-        file_path = Path(f"./riboback_pc4pn_mixture/{filename}")
-
-        if file_path.exists():
-            pass
-        else:    
-            print(i)
-            ValueError        
-    '''
 
     

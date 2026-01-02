@@ -2129,7 +2129,7 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
                     f.write(line + "\n")
         #
         gen = PsfGen()  # Suppress output since there's too much
-        gen.read_topology("all2aa/top_all36_na.rtf")
+        gen.read_topology("ribocg2all/top_all36_na.rtf")
 
         # Set up an alias for histidine protonation states
         gen.alias_residue(top_resname="ADE", pdb_resname="A")
