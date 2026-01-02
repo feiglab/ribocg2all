@@ -27,10 +27,11 @@ conda activate ribocg2all
 pip install -r requirements.txt
 
 # install psfgen
+conda install -c dglteam/label/th21_cu121 dgl
 conda install conda-forge::psfgen
 ```
 2. Run inference with CLI
-* input representation: "com", "p", "o3p", "c4p", "c3p", "pc4pn", "martini"
+* input representation: "com", "p", "o3p", "c4p", "c3p", "pc4pn", "martini".
 ```bash
 # Inference
 python backmapping.py --input "pdb file" or "folder path/" --output_path "output path/" --mode "input representation"
