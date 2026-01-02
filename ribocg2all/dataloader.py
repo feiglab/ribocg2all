@@ -17,7 +17,7 @@ from ribocg2all.calculate_properties import (get_molecular_geometry_lists,
                                   calculate_triangle_properties,
                                   transform_points,
                                   calculate_4points_properties)
-from all2aa.martini_mapping import (martini_mapping, 
+from ribocg2all.martini_mapping import (martini_mapping, 
                              cg_parser_format,
                              c4_prime_mapping,
                              p_c4_n_mapping)
