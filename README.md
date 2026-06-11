@@ -35,11 +35,10 @@ cd ribocg2all
 conda create --name ribocg2all python=3.10
 conda activate ribocg2all
 
-# install requirements
+# install ribocg2all
 pip install -e .
 ```
 2. Run inference with CLI
-* input representation: "com", "p", "c4p", "c3p", "pc4pn", "martini".
 ```bash
 # Inference
 ribocg2all --input "..." --output "..." --mode_na "..." --mode_prot "..." --weights "..." --minimize
