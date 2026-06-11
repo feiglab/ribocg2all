@@ -14,6 +14,10 @@
   <a href="https://huggingface.co/ambrosehui/ribocg2all-martini2aa/tree/main">
     <img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-ribocg2all--martini2aa-orange"/>
   </a>
+  &nbsp;
+  <a href="#">
+    <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Space-Playground-blue"/>
+  </a>
 </p>
 
 # ribocg2all
