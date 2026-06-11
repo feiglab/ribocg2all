@@ -18,7 +18,9 @@
   <a href="#">
     <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Space-Playground-blue"/>
   </a>
-  &nbsp;
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Linux-x86__64-informational?logo=linux&logoColor=white"/>
   &nbsp;
   <img src="https://img.shields.io/badge/macOS-M--chip-informational?logo=apple&logoColor=white"/>
