@@ -18,6 +18,10 @@
   <a href="#">
     <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Space-Playground-blue"/>
   </a>
+  &nbsp;
+  <img src="https://img.shields.io/badge/Linux-x86__64-informational?logo=linux&logoColor=white"/>
+  &nbsp;
+  <img src="https://img.shields.io/badge/macOS-M--chip-informational?logo=apple&logoColor=white"/>
 </p>
 
 # ribocg2all
@@ -31,15 +35,22 @@ Pull this repository
 git clone https://github.com/feiglab/ribocg2all.git
 ```
 1. If you just want to run the script, please install require package.
-```bash
-# enter ribocg2all
-cd ribocg2all
 
-# create conda env first
+**Linux (x86_64)**
+```bash
+cd ribocg2all
 conda create --name ribocg2all python=3.10
 conda activate ribocg2all
+pip install -e .
+```
 
-# install ribocg2all
+**macOS (Apple M-chip, arm64)**
+```bash
+cd ribocg2all
+conda create --name ribocg2all python=3.10
+conda activate ribocg2all
+# openmm and pdbfixer must be installed via conda on arm64
+conda install -c conda-forge openmm pdbfixer
 pip install -e .
 ```
 2. Run inference with CLI
