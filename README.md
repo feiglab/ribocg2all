@@ -4,12 +4,8 @@
 
 
 <p align="center">
-  <a href="https://huggingface.co/ambrosehui/ribocg2all-cg2martini/tree/main">
-    <img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-ribocg2all--cg2martini-orange"/>
-  </a>
-  &nbsp;
-  <a href="https://huggingface.co/ambrosehui/ribocg2all-martini2aa/tree/main">
-    <img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-ribocg2all--martini2aa-orange"/>
+  <a href="https://huggingface.co/ambrosehui/ribocg2all/tree/main">
+    <img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-ribocg2all-orange"/>
   </a>
   &nbsp;
   <a href="#">

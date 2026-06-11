@@ -21,27 +21,27 @@ from pathlib import Path
 # Fill in the real URLs (HuggingFace, Google Drive, direct link, …)
 WEIGHT_URLS: dict[str, str] = {
     "best_martini.pth": (
-        "https://huggingface.co/ambrosehui/ribocg2all-martini2aa/resolve/main/"
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_martini.pth"
     ),
     "best_com.pth": (
-        "https://huggingface.co/ambrosehui/ribocg2all-cg2martini/resolve/main/"
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_com.pth"
     ),
     "best_c4p.pth": (
-        "https://huggingface.co/ambrosehui/ribocg2all-cg2martini/resolve/main/"
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_c4p.pth"
     ),
     "best_pc4pn.pth": (
-        "https://huggingface.co/ambrosehui/ribocg2all-cg2martini/resolve/main/"
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_pc4pn.pth"
     ),
     "best_p.pth": (
-        "https://huggingface.co/ambrosehui/ribocg2all-cg2martini/resolve/main/"
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_p.pth"
     ),
     "best_c3p.pth": (
-        "https://huggingface.co/ambrosehui/ribocg2all-cg2martini/resolve/main/"
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_c3p.pth"
     ),
 }
