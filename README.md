@@ -78,16 +78,6 @@ run_backmapping(
 ```
 4. You also can run cookbook.ipynb.
 
-## CG representation available
-| CG representation | CG style | status |
-| --- | --- | --- |
-| YUP (P) | one-bead | ✅ |
-| C4' | one-bead | ✅ |
-| NAST (C3') | one-bead | ✅ |
-| Heavy atoms (COM) | one-bead | ✅ |
-| Vfold (P-C4'-N) | three-beads | ✅ |
-| Martini | mutliple-beads | ✅ |
-
 ## Citing
 ```json
 
