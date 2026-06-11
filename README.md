@@ -17,7 +17,9 @@
 </p>
 
 # ribocg2all
-ribocg2all is a method backmapping RNA structure from Coarse-Grained model to All-Atom model. The ribocg2all is design two modules: CG2Martini and Martini2AA. Inspired by previous study, the low-resolution CG model will generate to martini model (intermediate model), and further use Martini2AA to convert into AA model.
+ribocg2all is a method for backmapping RNA/DNA structures — and protein–nucleic acid complexes — from Coarse-Grained models to All-Atom resolution. The pipeline is built around two modules: **CG2Martini** and **Martini2AA**. Inspired by previous studies, a low-resolution CG model is first converted to a Martini intermediate representation, which is then reconstructed into a full all-atom model by Martini2AA.
+
+For protein–nucleic acid complexes, ribocg2all integrates with [cg2all](https://github.com/huhlim/cg2all) to handle the protein component, enabling end-to-end backmapping of mixed systems in a single command.
 
 ## How to use?
 Pull this repository
