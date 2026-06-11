@@ -18,9 +18,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Linux-x86__64-informational?logo=linux&logoColor=white"/>
+  <img src="image/badge-linux.svg"/>
   &nbsp;
-  <img src="https://img.shields.io/badge/macOS-M--chip-informational?logo=apple&logoColor=white"/>
+  <img src="image/badge-macos.svg"/>
 </p>
 
 # ribocg2all
