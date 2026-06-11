@@ -110,111 +110,6 @@ def calculate_4points_properties(pos_list):
     return torch.tensor([a, b, c, d, e, f,
                         A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P])
 
-def calculate_angles_and_dihedrals(coordinates):
-    """
-    计算给定三维坐标序列中的键角和二面角。
-
-    Args:
-        coordinates (np.ndarray): 一个形状为 [N, 3] 的NumPy数组，
-                                  其中 N 是点的数量，3 代表 (x, y, z) 坐标。
-                                  至少需要3个点来计算角度，至少需要4个点来计算旋转角。
-
-    Returns:
-        tuple: 包含两个列表的元组 (bond_angles, dihedral_angles)。
-               bond_angles (list): 存储所有按顺序计算的键角（弧度）。
-               dihedral_angles (list): 存储所有按顺序计算的二面角（弧度）。
-    """
-
-    num_points = coordinates.shape[0]
-
-    if num_points < 3:
-        raise ValueError("至少需要3个点来计算键角。")
-    # 警告可以保留，或者根据需求改为 raise ValueError
-    if num_points < 4:
-        print("警告: 点数少于4个，无法计算二面角。")
-
-    bond_angles = []
-    dihedral_angles = []
-
-    # 定义一个小的epsilon值来处理除以零的情况
-    EPSILON = 1e-8 
-
-    # --- 计算键角 (1-2-3) ---
-    # 对于点P1-P2-P3，计算以P2为顶点的夹角
-    for i in range(num_points - 2):
-        p1 = coordinates[i]
-        p2 = coordinates[i+1]
-        p3 = coordinates[i+2]
-
-        # 向量 P2P1 和 P2P3
-        v1 = p1 - p2
-        v2 = p3 - p2
-
-        norm_v1 = np.linalg.norm(v1)
-        norm_v2 = np.linalg.norm(v2)
-        
-        # 检查向量范数是否接近于零，以避免除以零
-        if norm_v1 < EPSILON or norm_v2 < EPSILON:
-            # 如果任一向量为零向量，则无法计算有效角度。
-            # 这里选择添加 NaN 或跳过，取决于您的需求。
-            # 常见做法是添加 NaN 或者一个特定的标志值。
-            bond_angles.append(torch.tensor(np.nan)) 
-            continue # 跳过当前循环迭代
-        
-        dot_product = np.dot(v1, v2)
-        
-        # 确保 cosine 值在 [-1, 1] 范围内，防止浮点误差导致 arccos 错误
-        cosine_angle = np.clip(dot_product / (norm_v1 * norm_v2), -1.0, 1.0)
-        angle = np.arccos(cosine_angle) # 弧度
-
-        bond_angles.append(torch.tensor(angle))
-
-    # --- 计算二面角 (1-2-3-4) ---
-    # 对于点P1-P2-P3-P4，计算平面(P1,P2,P3)和平面(P2,P3,P4)之间的夹角
-    for i in range(num_points - 3):
-        p1 = coordinates[i]
-        p2 = coordinates[i+1]
-        p3 = coordinates[i+2]
-        p4 = coordinates[i+3]
-
-        # 定义构成平面的向量
-        b1 = p2 - p1 # P1P2 向量
-        b2 = p3 - p2 # P2P3 向量 (共同的键)
-        b3 = p4 - p3 # P3P4 向量
-
-        # 检查共同键向量 b2 是否为零向量
-        norm_b2 = np.linalg.norm(b2)
-        if norm_b2 < EPSILON:
-            dihedral_angles.append(torch.tensor(np.nan))
-            continue # 跳过当前循环迭代
-
-        b2_unit = b2 / norm_b2
-
-        # 计算法向量 n1 = b1 x b2 和 n2 = b2 x b3
-        n1 = np.cross(b1, b2)
-        n2 = np.cross(b2, b3)
-
-        norm_n1 = np.linalg.norm(n1)
-        norm_n2 = np.linalg.norm(n2)
-        
-        # 检查法向量是否接近于零向量 (表示点共线或共面)
-        if norm_n1 < EPSILON or norm_n2 < EPSILON:
-            dihedral_angles.append(torch.tensor(np.nan))
-            continue # 跳过当前循环迭代
-
-        # 计算二面角的方法之一：使用 atan2 获取带符号的角度
-        # 详见 "Dihedral Angle Calculation" 或 "Proper Dihedral Angle"
-        # y = (n1 x n2) . b2_unit
-        # x = n1 . n2
-        y = np.dot(np.cross(n1, n2), b2_unit)
-        x = np.dot(n1, n2)
-
-        dihedral_angle = np.arctan2(y, x) # 弧度，范围 (-pi, pi]
-
-        dihedral_angles.append(torch.tensor(dihedral_angle))
-
-    return torch.stack(bond_angles), torch.stack(dihedral_angles)
-
 def calculate_angles_and_torsions2(coordinates: np.ndarray):
     """
     依照順序計算一系列 3D 座標點之間的角度和扭轉角（二面角）。
@@ -263,82 +158,6 @@ def calculate_angles_and_torsions2(coordinates: np.ndarray):
 
     return torch.stack(angles), torch.stack(torsions)
 
-def analyze_molecular_geometry(coordinates):
-    """
-    提供一個工具函式來分析原子座標的鍵長、鍵角和二面角。
-
-    參數:
-    coordinates (np.array): 一個形狀為 [l, 3] 的 NumPy 陣列，
-                            其中 l 是原子數量，3 是 [x, y, z] 座標。
-
-    回傳:
-    dict: 一個字典，包含計算鍵長、鍵角和二面角的函式。
-          使用範例：
-          calculator = analyze_molecular_geometry(my_coords_tensor)
-          bond_len = calculator['bond_length'](atom_idx1, atom_idx2)
-          angle = calculator['angle'](atom_idx1, atom_idx2, atom_idx3)
-          torsion_angle = calculator['torsion_angle'](atom_idx1, atom_idx2, atom_idx3, atom_idx4)
-    """
-
-    # --- 內部輔助函式 (與之前提供的相同，但它們會直接從 coordinates 獲取數據) ---
-
-    def _calculate_angle(idx1, idx2, idx3):
-        """計算三個指定原子索引形成的鍵角 (以中間原子 idx2 為頂點)。"""
-        atom1_coords = coordinates[idx1]
-        atom2_coords = coordinates[idx2]
-        atom3_coords = coordinates[idx3]
-
-        vec_BA = atom1_coords - atom2_coords
-        vec_BC = atom3_coords - atom2_coords
-
-        dot_product = np.dot(vec_BA, vec_BC)
-        norm_BA = np.linalg.norm(vec_BA) + 1e-8
-        norm_BC = np.linalg.norm(vec_BC) + 1e-8
-
-        #if norm_BA == 0 or norm_BC == 0:
-        #    return np.nan # 處理點重合的情況
-
-        cos_theta = dot_product / (norm_BA * norm_BC)
-        angle_rad = np.arccos(np.clip(cos_theta, -1.0, 1.0))
-        return np.degrees(angle_rad)
-
-    def _calculate_torsion_angle(idx1, idx2, idx3, idx4):
-        """計算四個指定原子索引形成的二面角 (idx1-idx2-idx3-idx4)。"""
-        a = coordinates[idx1]
-        b = coordinates[idx2]
-        c = coordinates[idx3]
-        d = coordinates[idx4]
-
-        v1 = b - a
-        v2 = c - b
-        v3 = d - c
-
-        n1 = np.cross(v1, v2)
-        n2 = np.cross(v2, v3)
-
-        n1_norm = np.linalg.norm(n1) + 1e-8
-        n2_norm = np.linalg.norm(n2) + 1e-8
-
-        #if n1_norm == 0 or n2_norm == 0:
-        #    return np.nan # 處理共線點的情況
-
-        n1 = n1 / n1_norm
-        n2 = n2 / n2_norm
-
-        cos_theta = np.dot(n1, n2)
-        cos_theta = np.clip(cos_theta, -1.0, 1.0) # 避免浮點數誤差
-
-        sin_theta = np.dot(np.cross(n1, n2), v2 / np.linalg.norm(v2)) # 確保正確的符號
-
-        angle_rad = np.arctan2(sin_theta, cos_theta)
-        return np.degrees(angle_rad)
-
-    # 回傳一個字典，其中包含可以使用的函式
-    return {
-        'angle': _calculate_angle,
-        'torsion_angle': _calculate_torsion_angle
-    }
-
 def get_molecular_geometry_lists(coordinates):
     """
     根據提供的定義列表，依序計算並回傳鍵長、鍵角和二面角。
@@ -380,35 +199,6 @@ def get_molecular_geometry_lists(coordinates):
         torsion_angles_list.append(torch.tensor(torsion))
 
     return torch.stack(angles_list), torch.stack(torsion_angles_list)
-
-def generate_sequences(data_input):
-    """
-    根據輸入 [l, 3] 生成三種不同長度的序列列表。
-
-    Args:
-        data_input (list): 包含兩個元素的列表，第一個元素是 'l' (序列的上限)，
-                           第二個元素是 '3' (表示需要生成三種不同長度的序列)。
-
-    Returns:
-        tuple: 包含三個列表的元組，分別是：
-               1. 長度為 2 的序列列表
-               2. 長度為 3 的序列列表
-               3. 長度為 4 的序列列表
-    """
-    l = len(data_input) # 從輸入中取出 l
-    
-    output_len_3 = []
-    output_len_4 = []
-
-    # 生成長度為 3 的序列 (i, i+1, i+2)
-    for i in range(l - 2): # 循環到 l-3，因為最後一個元素是 l-2
-        output_len_3.append((i, i + 1, i + 2))
-
-    # 生成長度為 4 的序列 (i, i+1, i+2, i+3)
-    for i in range(l - 3): # 循環到 l-4，因為最後一個元素是 l-3
-        output_len_4.append((i, i + 1, i + 2, i + 3))
-
-    return output_len_3, output_len_4
 
 def calculate_neighbors_within_cutoff(coords, cutoff_distance=10.0):
     """
@@ -532,8 +322,8 @@ def calculate_bond_properties(coords):
     l = coords.shape[0]
 
     # 初始化結果張量，用零填充
-    pseudo_bond_lengths = np.zeros((l, 4), dtype=np.float32)
-    pseudo_bond_vectors = np.zeros((l, 12), dtype=np.float32)
+    pseudo_bond_lengths = np.zeros((l, 5), dtype=np.float32)
+    pseudo_bond_vectors = np.zeros((l, 15), dtype=np.float32)
 
     for i in range(l):
         # 根據圖片中的標示，計算相應的偽鍵 (pseudo-bonds)
@@ -569,69 +359,15 @@ def calculate_bond_properties(coords):
             pseudo_bond_lengths[i, 3] = length_i_to_i_plus_2
             if length_i_to_i_plus_2 > 1e-6:
                 pseudo_bond_vectors[i, 9:12] = vec_i_to_i_plus_2 / length_i_to_i_plus_2
+        
+        if i < l - 1 and i >= 1:
+            vec_i_minus_to_i_plus_1 = coords[i+1] - coords[i-1]
+            length_i_minus_to_i_plus_1 = np.linalg.norm(vec_i_minus_to_i_plus_1)
+            pseudo_bond_lengths[i, 4] = length_i_minus_to_i_plus_1
+            if length_i_minus_to_i_plus_1 > 1e-6:
+                pseudo_bond_vectors[i, 12:15] = vec_i_minus_to_i_plus_1 / length_i_minus_to_i_plus_1
 
     return torch.from_numpy(pseudo_bond_lengths), torch.from_numpy(pseudo_bond_vectors)
-
-def get_graph_edge_index_pairs(distance_matrix, cutoff_distance=10.0):
-    """
-    從距離配對矩陣中獲取在指定截止距離內，排除自身的圖邊緣索引對。
-
-    Args:
-        distance_matrix (torch.Tensor): 距離配對矩陣，形狀為 [N, N]。
-        cutoff_distance (float): 距離截止值（閾值），單位為埃。
-
-    Returns:
-        torch.Tensor: 圖邊緣索引對，形狀為 (2, num_edge)。
-                      第一行是源節點索引，第二行是目標節點索引。
-    """
-
-    # 1. 找出所有距離小於截止距離的元素
-    # 這會返回一個布林張量 (True/False)
-    adj_matrix = distance_matrix <= cutoff_distance
-
-    # 2. 排除自環 (self-loops)
-    # 將對角線元素設置為 False，因為距離自己是 0，肯定小於截止值，但我們不希望自環。
-    adj_matrix.fill_diagonal_(False)
-
-    # 3. 獲取非零元素的索引 (即 True 的位置)
-    # torch.nonzero() 會返回一個 [num_true_elements, 2] 的張量
-    # 其中每一行是 (row_index, col_index)，代表一個邊 (源節點, 目標節點)
-    # .t() 進行轉置，得到 (2, num_edge)
-    edge_index = torch.nonzero(adj_matrix, as_tuple=False).t()
-
-    edge_scale = []
-    for i in range(edge_index.size()[1]):
-        if abs(edge_index[0][i] - edge_index[1][i]) == 1:
-            edge_scale.append(torch.tensor([1,0]))
-        else:
-            edge_scale.append(torch.tensor([0,1]))
-    edge_scale = torch.stack(edge_scale)
-    return edge_scale, edge_index
-
-def check_consecutive_unique_values(data_list):
-    """
-    這個函數會先將列表中的重複元素去除，然後檢查剩下的唯一值是否連續。
-    
-    例如:
-    [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4] -> [1, 2, 3, 4] -> True
-    [1, 1, 2, 2, 4, 4] -> [1, 2, 4] -> False
-    """
-    # 步驟 1: 去除重複元素並排序
-    # 使用 set() 快速去除重複，然後轉回 list 並排序以確保順序正確
-    unique_sorted_list = sorted(list(set(data_list)))
-
-    # 步驟 2: 檢查唯一值數列是否連續
-    # 我們可以檢查列表中的每個元素是否等於前一個元素 + 1
-    # 如果列表長度小於 2，則我們認為它是連續的
-    if len(unique_sorted_list) < 2:
-        return True
-    
-    # 檢查是否連續
-    for i in range(1, len(unique_sorted_list)):
-        if unique_sorted_list[i] != unique_sorted_list[i-1] + 1:
-            return False
-            
-    return True
 
 def transform_points(pos):
     """

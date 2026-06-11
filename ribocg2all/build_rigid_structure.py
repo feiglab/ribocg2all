@@ -6,11 +6,143 @@ from psfgen import PsfGen
 import numpy as np
 import traceback
 import warnings
-import time 
+import time
 import torch
+import os
 warnings.filterwarnings("ignore")
 
-from ribocg2all.calculate_properties import get_first_three_indices_flat_list
+from .calculate_properties import get_first_three_indices_flat_list
+
+ATOM_NAMES = ["O3'", "P", "O1P", "O2P", "O5'"]
+ 
+_PERMS3 = torch.tensor([
+    [0, 1, 2], [0, 2, 1], [1, 0, 2],
+    [1, 2, 0], [2, 0, 1], [2, 1, 0],
+], dtype=torch.long)
+ 
+ 
+def assign_phosphate_chirality(
+    coords: torch.Tensor,
+    o3p_dist_tol: float = 0.05,
+) -> torch.Tensor:
+    """
+    批次判斷磷酸基團幾何，將 O3'、O1P、O2P 分配到正確座標。
+ 
+    O1P/O2P 定義：以 (O3'-P)×(O5'-P) 法向量為基準，
+                  投影為正者 = O1P，投影為負者 = O2P。
+ 
+    Parameters
+    ----------
+    coords : torch.Tensor, shape (B, L, 5, 3)
+        輸入順序 [O3'(?), P, O1P(?), O2P(?), O5']
+    o3p_dist_tol : float
+        O3' 辨識的距離差閾值（Å），預設 0.05。
+ 
+    Returns
+    -------
+    torch.Tensor, shape (B, L, 5, 3)
+        重排後座標，順序 [O3', P, O1P, O2P, O5']
+    """
+    assert coords.ndim == 4 and coords.shape[-2:] == (5, 3), \
+        f"需要 (B, L, 5, 3)，收到 {tuple(coords.shape)}"
+ 
+    coords = coords.float()
+    B, L   = coords.shape[:2]
+    device = coords.device
+ 
+    p   = coords[:, :, 1, :]             # (B, L, 3) 固定
+    o5p = coords[:, :, 4, :]             # (B, L, 3) 固定
+ 
+    # 三個候選 (B, L, 3, 3)
+    cands = coords[:, :, [0, 2, 3], :]
+ 
+    # ── 步驟 1：O3' = 到 O5' 距離最遠者 ──────────────────────────────────────
+    dist_o5p           = (cands - o5p.unsqueeze(2)).norm(dim=-1)   # (B, L, 3)
+    srt_dist, srt_idx  = dist_o5p.sort(dim=-1, descending=True)
+    o3p_slot           = srt_idx[:, :, 0]                          # (B, L)
+    gap                = srt_dist[:, :, 0] - srt_dist[:, :, 1]
+    use_dist           = gap > o3p_dist_tol                         # (B, L) bool
+ 
+    o3p_coord = cands.gather(
+        2, o3p_slot[:, :, None, None].expand(B, L, 1, 3)
+    ).squeeze(2)                                                    # (B, L, 3)
+ 
+    # ── 步驟 2：O1P/O2P 用法向量投影定義 ─────────────────────────────────────
+    # 法向量 n = (O3' - P) × (O5' - P)，shape (B, L, 3)
+    n = torch.linalg.cross(o3p_coord - p, o5p - p, dim=-1)        # (B, L, 3)
+ 
+    # 取出剩餘兩個非橋接氧
+    arange3  = torch.arange(3, device=device).view(1, 1, 3).expand(B, L, 3)
+    sort_key = arange3.float() + (arange3 == o3p_slot.unsqueeze(-1)).float() * 100
+    two_idx  = sort_key.argsort(dim=-1)[:, :, :2]                  # (B, L, 2)
+ 
+    two_cands = cands.gather(
+        2, two_idx[:, :, :, None].expand(B, L, 2, 3)
+    )                                                               # (B, L, 2, 3)
+ 
+    # 計算兩個候選相對於 P 的向量，投影到 n
+    # proj[..., k] = dot(cand_k - P, n)
+    proj = ((two_cands - p.unsqueeze(2)) * n.unsqueeze(2)).sum(dim=-1)  # (B, L, 2)
+ 
+    # O1P = proj < 0（法向量負側），O2P = proj > 0（正側）
+    # argmin(proj) 給 O1P 的 index
+    o1p_local = proj.argmin(dim=-1)                                 # (B, L), 值 ∈ {0,1}
+    o2p_local = 1 - o1p_local
+ 
+    o1p = two_cands.gather(
+        2, o1p_local[:, :, None, None].expand(B, L, 1, 3)
+    ).squeeze(2)                                                    # (B, L, 3)
+    o2p = two_cands.gather(
+        2, o2p_local[:, :, None, None].expand(B, L, 1, 3)
+    ).squeeze(2)
+ 
+    # ── 步驟 3：退回全排列（O3' 距離不明確時）──────────────────────────────
+    if not use_dist.all():
+        perms3  = _PERMS3.to(device)
+        all3    = cands[:, :, perms3, :]                            # (B, L, 6, 3, 3)
+ 
+        # 對每種排列計算 n 和投影，選 O3' 讓其餘兩個投影符號最明確的排列
+        o3p3  = all3[:, :, :, 0, :]                                 # (B, L, 6, 3)
+        rem3  = all3[:, :, :, 1:, :]                                # (B, L, 6, 2, 3)
+ 
+        p6    = p.unsqueeze(2).expand_as(o3p3)
+        o5p6  = o5p.unsqueeze(2).expand_as(o3p3)
+        n6    = torch.linalg.cross(o3p3 - p6, o5p6 - p6, dim=-1)  # (B, L, 6, 3)
+ 
+        # 投影兩個剩餘氧到 n6
+        proj6 = ((rem3 - p.unsqueeze(2).unsqueeze(3)) *
+                  n6.unsqueeze(3)).sum(dim=-1)                      # (B, L, 6, 2)
+ 
+        # 選 O3' 排列：兩個剩餘氧的投影絕對值最大（最明確分開）
+        clarity = proj6.abs().min(dim=-1).values                    # (B, L, 6)
+        best3   = clarity.argmax(dim=-1)                            # (B, L)
+ 
+        best3_a = all3.gather(
+            2, best3[:, :, None, None, None].expand(B, L, 1, 3, 3)
+        ).squeeze(2)                                                # (B, L, 3, 3)
+        best_n  = n6.gather(
+            2, best3[:, :, None, None].expand(B, L, 1, 3)
+        ).squeeze(2)                                                # (B, L, 3)
+ 
+        o3p3_best = best3_a[:, :, 0, :]
+        rem3_best = best3_a[:, :, 1:, :]                           # (B, L, 2, 3)
+        proj3_best = ((rem3_best - p.unsqueeze(2)) *
+                       best_n.unsqueeze(2)).sum(dim=-1)             # (B, L, 2)
+        o1p3_local = proj3_best.argmin(dim=-1)
+        o2p3_local = 1 - o1p3_local
+        o1p3 = rem3_best.gather(
+            2, o1p3_local[:, :, None, None].expand(B, L, 1, 3)
+        ).squeeze(2)
+        o2p3 = rem3_best.gather(
+            2, o2p3_local[:, :, None, None].expand(B, L, 1, 3)
+        ).squeeze(2)
+ 
+        m         = (~use_dist)[:, :, None]
+        o3p_coord = torch.where(m.expand_as(o3p_coord), o3p3_best, o3p_coord)
+        o1p       = torch.where(m.expand_as(o1p),       o1p3,      o1p)
+        o2p       = torch.where(m.expand_as(o2p),       o2p3,      o2p)
+ 
+    return torch.stack([o3p_coord, p, o1p, o2p, o5p], dim=2)
 
 def gram_schmidt_torch(M):
     """
@@ -335,7 +467,10 @@ def calculate_next_atom_coords_batch_torch(coords_A, coords_B, coords_C, bond_le
     if not (coords_A.ndim == 2 and coords_A.shape[1] == 3 and
             coords_B.ndim == 2 and coords_B.shape[1] == 3 and
             coords_C.ndim == 2 and coords_C.shape[1] == 3):
-        raise ValueError("coords_A, coords_B, coords_C 必須是形狀為 (l, 3) 的張量。")
+        coords_A = coords_A.unsqueeze(0)
+        coords_B = coords_B.unsqueeze(0)
+        coords_C = coords_C.unsqueeze(0)
+
 
     if not (bond_length.ndim == 2 and bond_length.shape[1] == 1 and
             bond_angle_rad.ndim == 2 and bond_angle_rad.shape[1] == 1 and
@@ -417,31 +552,38 @@ def third_point_batch_torch(P1, P2, bond_length, bond_angle):
 
     return P3
 
-def calculate_rna_torsion_angles(pdb_file_path):
-    """
-    計算給定 PDB 檔案中 RNA 分子的所有 backbone 和糖苷鍵旋轉角。
+def calculate_na_info(pdb_file_path):
+    allowed_names = ["DG", "DC", "DT", "DA", 
+                     "A", "U", "C", "G",
+                     "GUA", "ADE", "CYT", "URA", "THY"]
+    sc_atom_list = {
+        "U": ["N1", "C2", "O2", "N3", "C4", "O4", "C5", "C6"],
+        "DT": ["N1", "C2", "O2", "N3", "C4", "O4", "C5", "C5M", "C6"],
+        "DC": ["N1", "C2", "O2", "N3", "C4", "N4", "C5", "C6"],
+        "DG": ["N9", "C8", "N7", "C5", "C6", "O6", "N1", "C2", "N2", "N3", "C4"],
+        "DA": ["N9", "C8", "N7", "C5", "C6", "N6", "N1", "C2", "N3", "C4"],
+        "C": ["N1", "C2", "O2", "N3", "C4", "N4", "C5", "C6"],
+        "G": ["N9", "C8", "N7", "C5", "C6", "O6", "N1", "C2", "N2", "N3", "C4"],
+        "A": ["N9", "C8", "N7", "C5", "C6", "N6", "N1", "C2", "N3", "C4"]
+    }
 
-    參數:
-    pdb_file_path (str): PDB 檔案的路徑。
-
-    返回:
-    dict: 一個字典，鍵是殘基 ID (鏈ID, 殘基序號)，值是包含所有旋轉角的字典。
-          如果某個角度無法計算，則為 None。
-    """
     parser = PDBParser()
     structure = parser.get_structure("RNA", pdb_file_path)
-
-    torsion_angles = {}
+    torsion_angles = []
     for model in structure:
         for chain in model:
-            # 遍歷鏈中的殘基
-            # 我們需要確保有足夠的原子來計算每個角度
-            # 並且需要考慮相鄰殘基之間的連接
             residues = list(chain.get_residues())
+            # skip protein
+            if all(name.get_resname() in allowed_names for name in residues) != True:
+                continue
+
             residue_count = 0
+            residues_list = [i.get_id()[1] for i in residues]
             for i in range(len(residues)):
                 res_id = residues[i].get_id()
                 resname = residues[i].get_resname()
+                segid = residues[i].segid.strip()
+
                 if resname == "GUA":
                     resname = "G"
                 elif resname == "ADE":
@@ -450,15 +592,18 @@ def calculate_rna_torsion_angles(pdb_file_path):
                     resname = "C"
                 elif resname == "URA":
                     resname = "U"
+                elif resname == "THY":
+                    resname = "DT"
 
-                if resname not in ("A", "C", "U", "G"):
+                # skip ligand
+                if resname not in ("A", "C", "U", "G", "DA", "DC", "DT", "DG"):
                     continue
-
+                
+                # skip first and last
                 if residue_count == 0 or residue_count == len(residues)-1:
                     residue_count += 1
                     continue
-                  
-
+                #
                 angles = {
                     'resname': resname,
                     'alpha': None,
@@ -480,12 +625,8 @@ def calculate_rna_torsion_angles(pdb_file_path):
                     'delta_b': None,
                     'epsilon_b': None,
                     'zeta_b': None,
-                    'translation': None,
-                    'rotation': None,
-                    'com': None,
                     'unit_pos': None,
-                    'unit_pos2': None,
-                    'unit_pos3': None,
+                    'unit_pos_origin': None,
                     'v0': None,
                     'v1': None,
                     'v2': None,
@@ -493,360 +634,108 @@ def calculate_rna_torsion_angles(pdb_file_path):
                     'v4': None
                 }
 
-                # 提取當前殘基和前後殘基的原子
-                # 每個角度需要特定的原子來計算
+                # get info
                 try:
-                    # Beta (β): P - O5' - C5' - C4'
-                    # 需要前一個殘基的 P 原子和當前殘基的 O5', C5', C4'
-                    if i >= 0:
-                        #prev_res = residues[i]
-                        if 'P' in residues[i] and 'O5\'' in residues[i] and 'C5\'' in residues[i] and 'C4\'' in residues[i]:
-                            p_prev = residues[i]['P'].get_vector()
-                            
-                            o5_prime = residues[i]['O5\''].get_vector()
-                            c5_prime = residues[i]['C5\''].get_vector()
-                            c4_prime = residues[i]['C4\''].get_vector()
-
-                            angles['beta'] = torch.tensor(calc_dihedral(p_prev, o5_prime, c5_prime, c4_prime))
-                            angles['beta_a'] = torch.tensor(calc_angle(o5_prime, c5_prime, c4_prime))
-                            angles['beta_b'] = torch.tensor((c5_prime -  c4_prime).norm())
-                
-                            
-                except KeyError:
-                    print(traceback.format_exc())
-                    pass # 原子不存在，跳過
-
-                try:
-                    # Alpha (α): O3' - P - O5' - C5'
-                    # 需要前一個殘基的 O3' 和當前殘基的 P, O5', C5'
-                    if i > 0:
-                        prev_res = residues[i-1]
-                        if 'O3\'' in prev_res and 'P' in residues[i] and 'O5\'' in residues[i] and 'C5\'' in residues[i]:
-                            o3_prime_prev = prev_res['O3\''].get_vector()
-                            p = residues[i]['P'].get_vector()
-                            o5_prime = residues[i]['O5\''].get_vector()
-                            c5_prime = residues[i]['C5\''].get_vector()
-                            angles['alpha'] = torch.tensor(calc_dihedral(o3_prime_prev, p, o5_prime, c5_prime))
-                            angles['alpha_a'] = torch.tensor(calc_angle(p, o5_prime, c5_prime))
-                            angles['alpha_b'] = torch.tensor((o5_prime - c5_prime).norm())
-                except KeyError:
-                    print(i)
-
-                try:
-                    # Gamma (γ): O5' - C5' - C4' - C3'
-                    if 'O5\'' in residues[i] and 'C5\'' in residues[i] and 'C4\'' in residues[i] and 'C3\'' in residues[i]:
+                    try:
+                        o3_prime_prev = residues[i-1]['O3\''].get_vector()
+                        p = residues[i]['P'].get_vector()
                         o5_prime = residues[i]['O5\''].get_vector()
                         c5_prime = residues[i]['C5\''].get_vector()
                         c4_prime = residues[i]['C4\''].get_vector()
                         c3_prime = residues[i]['C3\''].get_vector()
+                        o4_prime = residues[i]['O4\''].get_vector()
+                        c1_prime = residues[i]['C1\''].get_vector()
+                        c2_prime = residues[i]['C2\''].get_vector()
+                        o3_prime = residues[i]['O3\''].get_vector()
+                        p_next = residues[i+1]['P'].get_vector()
+                        o5_prime_next = residues[i+1]['O5\''].get_vector()
+
+                        try:
+                            o1p = residues[i]['O1P'].get_vector()
+                            o2p = residues[i]['O2P'].get_vector()
+                        except:
+                            o1p = residues[i]['OP1'].get_vector()
+                            o2p = residues[i]['OP2'].get_vector()
+  
+
+                        # position
+                        bb_sc_coordinates = [
+                            o3_prime_prev.get_array(),
+                            p.get_array(),
+                            o1p.get_array(),
+                            o2p.get_array(),
+                            o5_prime.get_array(),
+                            c5_prime.get_array(),
+                            c4_prime.get_array(),
+                            o4_prime.get_array(),
+                            c3_prime.get_array(),
+                            o3_prime.get_array(),
+                            c2_prime.get_array(),
+                            c1_prime.get_array(),
+                        ]
+                        #
+                        for sc_id in sc_atom_list[resname]:
+                            try: 
+                                bb_sc_coordinates.append(residues[i][sc_id].get_vector().get_array())
+                            except: # except CT C5M/C7
+                                bb_sc_coordinates.append(residues[i]["C7"].get_vector().get_array())
+
+                        for pad in range(23 - len(bb_sc_coordinates)):
+                            bb_sc_coordinates.append(np.array([0.0,0.0,0.0]))
+
+                        all_coordinates_ = torch.tensor(bb_sc_coordinates, dtype=torch.float32)
+                        #assign_phosphate_chirality(all_coordinates_[])
+
+                        angles['unit_pos_origin'] = all_coordinates_
+         
+                        # alpha
+                        angles['alpha'] = torch.tensor(calc_dihedral(o3_prime_prev, p, o5_prime, c5_prime))
+                        angles['alpha_a'] = torch.tensor(calc_angle(p, o5_prime, c5_prime))
+                        angles['alpha_b'] = torch.tensor((o5_prime - c5_prime).norm())
+
+                        # beta
+                        angles['beta'] = torch.tensor(calc_dihedral(p, o5_prime, c5_prime, c4_prime))
+                        angles['beta_a'] = torch.tensor(calc_angle(o5_prime, c5_prime, c4_prime))
+                        angles['beta_b'] = torch.tensor((c5_prime -  c4_prime).norm())
+
+                        # gemma
                         angles['gamma'] = torch.tensor(calc_dihedral(o5_prime, c5_prime, c4_prime, c3_prime))
                         angles['gamma_a'] = torch.tensor(calc_angle(c5_prime, c4_prime, c3_prime))
                         angles['gamma_b'] = torch.tensor((c4_prime - c3_prime).norm())
-                except KeyError:
-                    pass
-                '''
-                try:
-                    #  (puck): C4' - C3' - C2' - C1'
-                    if 'C1\'' in residues[i] and 'C2\'' in residues[i] and 'C4\'' in residues[i] and 'C3\'' in residues[i]:
-                        c4_prime = residues[i]['C4\''].get_vector()
-                        c3_prime = residues[i]['C3\''].get_vector()
-                        c2_prime = residues[i]['C2\''].get_vector()
-                        c1_prime = residues[i]['C1\''].get_vector()
-                        angles['puck'] = torch.tensor(calc_dihedral(c4_prime, c3_prime,c2_prime,c1_prime))
 
-                except KeyError:
-                    pass
-                '''
-
-                try:
-                    #  P: v0, v1, v2, v3, v4
-                    c4_prime = residues[i]['C4\''].get_vector()
-                    o4_prime = residues[i]['O4\''].get_vector()
-                    c1_prime = residues[i]['C1\''].get_vector()
-                    c2_prime = residues[i]['C2\''].get_vector()
-                    c3_prime = residues[i]['C3\''].get_vector()
-                    angles['v0'] = torch.tensor(calc_dihedral(c4_prime, o4_prime,c1_prime,c2_prime))
-                    angles['v1'] = torch.tensor(calc_dihedral(o4_prime, c1_prime,c2_prime,c3_prime))
-                    angles['v2'] = torch.tensor(calc_dihedral(c1_prime, c2_prime,c3_prime,c4_prime))
-                    angles['v3'] = torch.tensor(calc_dihedral(c2_prime, c3_prime,c4_prime,o4_prime))
-                    angles['v4'] = torch.tensor(calc_dihedral(c3_prime, c4_prime,o4_prime,c1_prime))
-
-
-                except KeyError:
-                    pass
-
-                try:
-                    # Delta (δ): C5' - C4' - C3' - O3'
-                    if 'C5\'' in residues[i] and 'C4\'' in residues[i] and 'C3\'' in residues[i] and 'O3\'' in residues[i]:
-                        c5_prime = residues[i]['C5\''].get_vector()
-                        c4_prime = residues[i]['C4\''].get_vector()
-                        c3_prime = residues[i]['C3\''].get_vector()
-                        o3_prime = residues[i]['O3\''].get_vector()
+                        # delta
                         angles['delta'] = torch.tensor(calc_dihedral(c5_prime, c4_prime, c3_prime, o3_prime))
                         angles['delta_a'] = torch.tensor(calc_angle(c4_prime, c3_prime, o3_prime))
                         angles['delta_b'] = torch.tensor((c3_prime - o3_prime).norm())
-                except KeyError:
-                    pass
 
-                try:
-                    # Epsilon (ε): C4' - C3' - O3' - P (of next residue)
-                    # 需要當前殘基的 C4', C3', O3' 和下一個殘基的 P
-                    if i < len(residues) - 1:
-                        next_res = residues[i+1]
-                        if 'C4\'' in residues[i] and 'C3\'' in residues[i] and 'O3\'' in residues[i] and 'P' in next_res:
-                            c4_prime = residues[i]['C4\''].get_vector()
-                            c3_prime = residues[i]['C3\''].get_vector()
-                            o3_prime = residues[i]['O3\''].get_vector()
-                            p_next = next_res['P'].get_vector()
-                            angles['epsilon'] = torch.tensor(calc_dihedral(c4_prime, c3_prime, o3_prime, p_next))
-                            angles['epsilon_a'] = torch.tensor(calc_angle(c3_prime, o3_prime, p_next))
-                            angles['epsilon_b'] = torch.tensor((o3_prime - p_next).norm())
-                except KeyError:
-                    pass
+                        # epsilon
+                        angles['epsilon'] = torch.tensor(calc_dihedral(c4_prime, c3_prime, o3_prime, p_next))
+                        angles['epsilon_a'] = torch.tensor(calc_angle(c3_prime, o3_prime, p_next))
+                        angles['epsilon_b'] = torch.tensor((o3_prime - p_next).norm())
 
-                try:
-                    # Zeta (ζ): C3' - O3' - P - O5' (of next residue)
-                    # 需要當前殘基的 C3', O3' 和下一個殘基的 P, O5'
-                    if i < len(residues) - 1:
-                        next_res = residues[i+1]
-                        if 'C3\'' in residues[i] and 'O3\'' in residues[i] and 'P' in next_res and 'O5\'' in next_res:
-                            c3_prime = residues[i]['C3\''].get_vector()
-                            o3_prime = residues[i]['O3\''].get_vector()
-                            p_next = next_res['P'].get_vector()
-                            o5_prime_next = next_res['O5\''].get_vector()
-                            angles['zeta'] = torch.tensor(calc_dihedral(c3_prime, o3_prime, p_next, o5_prime_next))
-                            angles['zeta_a'] = torch.tensor(calc_angle(o3_prime, p_next, o5_prime_next))
-                            angles['zeta_b'] = torch.tensor((p_next - o5_prime_next).norm())
-                except KeyError:
-                    pass
+                        # zeta
+                        angles['zeta'] = torch.tensor(calc_dihedral(c3_prime, o3_prime, p_next, o5_prime_next))
+                        angles['zeta_a'] = torch.tensor(calc_angle(o3_prime, p_next, o5_prime_next))
+                        angles['zeta_b'] = torch.tensor((p_next - o5_prime_next).norm())                        
 
-
-                try:
-                    # calculate rotation
-                    #if 'P' in residues[i] and 'C4\'' in residues[i] and 'C1\'' in residues[i]:
-                    if 'P' in residues[i] and 'C4\'' in residues[i] and 'O3\'' in residues[i]:
-                        p = residues[i]['P'].get_vector()
-                        c4_prime = residues[i]['C4\''].get_vector()
-                        c1_prime = residues[i]['O3\''].get_vector()
-                        #c1_prime = residues[i]['C1\''].get_vector()
-                        three_point = torch.tensor([[p[0],p[1],p[2]],
-                                                    [c4_prime[0],c4_prime[1],c4_prime[2]],
-                                                    [c1_prime[0],c1_prime[1],c1_prime[2]]],dtype=torch.float32)
-                        origin_point = torch.tensor([[1.0,0.0,0.0],
-                                                    [0.0,1.0,0.0],
-                                                    [0.0,0.0,1.0]],dtype=torch.float32)
-                        angles['rotation'] = kabsch(origin_point, three_point)[0]
-                        translation_ = kabsch(origin_point, three_point)[1]
-                        rot_, tran_ = kabsch(three_point, origin_point)
-                        #
-                        p_ = (residues[i]['P'].get_vector()).get_array()
-                        o5_prime_ = (residues[i]['O5\''].get_vector()).get_array()
-                        c5_prime_ = (residues[i]['C5\''].get_vector()).get_array()
-                        o4_prime_ = (residues[i]['O4\''].get_vector()).get_array()
-                        c4_prime_ = (residues[i]['C4\''].get_vector()).get_array()
-                        c3_prime_ = (residues[i]['C3\''].get_vector()).get_array()
-                        c2_prime_ = (residues[i]['C2\''].get_vector()).get_array()
-                        c1_prime_ = (residues[i]['C1\''].get_vector()).get_array()
-                        o3_prime_ = (residues[i]['O3\''].get_vector()).get_array()
-                        #
-                        all_coordinates_ = torch.tensor([
-                            p_,
-                            o5_prime_,
-                            c5_prime_,
-                            o4_prime_,
-                            c4_prime_,
-                            c3_prime_,
-                            c2_prime_,
-                            c1_prime_,
-                            o3_prime_
-                        ], dtype=torch.float32)
-                        #
-                  
-                        if 'N9' in residues[i]:
-                            N_ = (residues[i]['N9'].get_vector()).get_array()
-                        else:
-                            N_ = (residues[i]['N1'].get_vector()).get_array()
-                        all_coordinates_2 = torch.tensor([
-                            p_,
-                            o5_prime_,
-                            c5_prime_,
-                            o4_prime_,
-                            c4_prime_,
-                            c3_prime_,
-                            c2_prime_,
-                            c1_prime_,
-                            o3_prime_,
-                            N_
-                        ], dtype=torch.float32)
-                 
-                        #
-                        angles['unit_pos'] = (rot_ @ all_coordinates_.T).T + tran_
-                        #angles['unit_pos2'] = (rot_ @ all_coordinates2_.T).T + tran_
-                        angles['unit_pos2'] = all_coordinates_
-                        angles['unit_pos3'] = (rot_ @ all_coordinates_2.T).T + tran_
-                except KeyError:
-                    pass
-
-                try:
-                    if i > 0:
-                        prev_res = residues[i-1]
-                        if 'O3\'' in prev_res and 'P' in residues[i] and 'O5\'' in residues[i] and 'C5\'' in residues[i]:
-                            o3_prime_prev = (prev_res['O3\''].get_vector()).get_array()
-                            p = (residues[i]['P'].get_vector()).get_array()
-                            op1 = (residues[i]['OP1'].get_vector()).get_array()
-                            op2 = (residues[i]['OP2'].get_vector()).get_array()
-                            o5_prime = (residues[i]['O5\''].get_vector()).get_array()
-                            c5_prime = (residues[i]['C5\''].get_vector()).get_array()
-                            o4_prime = (residues[i]['O4\''].get_vector()).get_array()
-                            c4_prime = (residues[i]['C4\''].get_vector()).get_array()
-                            c3_prime = (residues[i]['C3\''].get_vector()).get_array()
-                            c2_prime = (residues[i]['C2\''].get_vector()).get_array()
-                            c1_prime = (residues[i]['C1\''].get_vector()).get_array()
-
-                            all_coordinates = torch.tensor([
-                                o3_prime_prev,
-                                p,
-                                op1,
-                                op2,
-                                o5_prime,
-                                c5_prime,
-                                o4_prime,
-                                c4_prime,
-                                c3_prime,
-                                c2_prime,
-                                c1_prime
-                            ], dtype=torch.float32)
-                            average_position = torch.mean(all_coordinates, dim=0)
-                            #average_position2 = torch.mean(all_coordinates[[0,6,9]], dim=0)
-
-                            angles['translation'] = average_position - translation_
-                            angles['com'] = average_position
-                    elif i == 0:
-                        if 'P' in residues[i] and 'O5\'' in residues[i] and 'C5\'' in residues[i]:
-                            #o3_prime_prev = (prev_res['O3\''].get_vector()).get_array()
-                            p = (residues[i]['P'].get_vector()).get_array()
-                            op1 = (residues[i]['OP1'].get_vector()).get_array()
-                            op2 = (residues[i]['OP2'].get_vector()).get_array()
-                            o5_prime = (residues[i]['O5\''].get_vector()).get_array()
-                            c5_prime = (residues[i]['C5\''].get_vector()).get_array()
-                            o4_prime = (residues[i]['O4\''].get_vector()).get_array()
-                            c4_prime = (residues[i]['C4\''].get_vector()).get_array()
-                            c3_prime = (residues[i]['C3\''].get_vector()).get_array()
-                            c2_prime = (residues[i]['C2\''].get_vector()).get_array()
-                            c1_prime = (residues[i]['C1\''].get_vector()).get_array()
-                            #o3_prime = (residues[i]['O3\''].get_vector()).get_array()
-
-
-                            all_coordinates = torch.tensor([
-                                p,
-                                op1,
-                                op2,
-                                o5_prime,
-                                c5_prime,
-                                o4_prime,
-                                c4_prime,
-                                c3_prime,
-                                c2_prime,
-                                c1_prime,
-                                #o3_prime
-                            ], dtype=torch.float32)
-                            average_position = torch.mean(all_coordinates, dim=0)
-                            #average_position2 = torch.mean(all_coordinates[[0,6,9]], dim=0)
-
-                            angles['translation'] = average_position - translation_
-                            angles['com'] = average_position
-
+                        # sugar pucker
+                        angles['v0'] = torch.tensor(calc_dihedral(c4_prime, o4_prime,c1_prime,c2_prime))
+                        angles['v1'] = torch.tensor(calc_dihedral(o4_prime, c1_prime,c2_prime,c3_prime))
+                        angles['v2'] = torch.tensor(calc_dihedral(c1_prime, c2_prime,c3_prime,c4_prime))
+                        angles['v3'] = torch.tensor(calc_dihedral(c2_prime, c3_prime,c4_prime,o4_prime))
+                        angles['v4'] = torch.tensor(calc_dihedral(c3_prime, c4_prime,o4_prime,c1_prime))
+                    
+                    except:
+                        print(traceback.format_exc())
 
                 except KeyError:
                     pass
 
-                torsion_angles[res_id[1]] = angles
+                #torsion_angles[segid+str(res_id[1])] = angles
+                torsion_angles.append(angles)
                 residue_count += 1
 
     return torsion_angles
-
-def reformat_parameter(s,v, cg_model, mode="pred", device="cpu"):
-    bb_index = get_first_three_indices_flat_list(cg_model['resids'])
-    resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
-    bb_coord = [cg_model['coords'][0][i] for i in bb_index]
-
-    coord_key = []
-    for ck_ in range(int(len(bb_coord)/3)):
-        #coord_key.append(torch.mean(torch.stack(bb_coord[ck_*3:ck_*3+3],dim=0), dim=0))
-        if ck_ == 0:
-            bb1 = bb_coord[ck_*3] * 4
-            total_num = 10
-        else:
-            bb1 = bb_coord[ck_*3] * 5
-            total_num = 11
-        bb2 = bb_coord[ck_*3 + 1] * 3
-        bb3 = bb_coord[ck_*3 + 2] * 3
-        coord_key.append((bb1 + bb2 + bb3) / total_num)
-
-
-    total_par = {}
-    for i in range(s.size()[0]):
-        v_ = v[i]
-        s_ = s[i]
-        if mode == "pred":
-            total_par[i+1] = {
-                    'resname': resname_key[i][0],
-                    'alpha': s_[0],
-                    'beta': s_[1],
-                    'gamma': s_[2],
-                    'delta': s_[3],
-                    'epsilon': s_[4],
-                    'zeta': s_[5],
-                    #'alpha': torch.atan2(s_[0], s_[1]),
-                    #'beta': torch.atan2(s_[2], s_[3]),
-                    #'gamma': torch.atan2(s_[4], s_[5]),
-                    #'delta': torch.atan2(s_[6], s_[7]),
-                    #'epsilon': torch.atan2(s_[8], s_[9]),
-                    #'zeta': torch.atan2(s_[10], s_[11]),
-                    'puck': None,
-                    #'alpha_a': s_[6],
-                    #'beta_a': s_[7],
-                    #'gamma_a': s_[8],
-                    #'delta_a': s_[9],
-                    #'epsilon_a': s_[10],
-                    #'zeta_a': s_[11],
-                    #'alpha_b': s_[12],
-                    #'beta_b': s_[13],
-                    #'gamma_b': s_[14],
-                    #'delta_b': s_[15],
-                    #'epsilon_b': s_[16],
-                    #'zeta_b': s_[17],
-                    'rotation': gram_schmidt_torch(v_[0:3,:]),
-                    'translation': v_[3,:],
-                    'com': (coord_key[i]).to(device)
-                }
-        else:
-            total_par[i+1] = {
-                    'resname': resname_key[i][0],
-                    'alpha': s_[0],
-                    'beta': s_[1],
-                    'gamma': s_[2],
-                    'delta': s_[3],
-                    'epsilon': s_[4],
-                    'zeta': s_[5],
-                    'puck': None,
-                    'alpha_a': s_[6],
-                    'beta_a': s_[7],
-                    'gamma_a': s_[8],
-                    'delta_a': s_[9],
-                    'epsilon_a': s_[10],
-                    'zeta_a': s_[11],
-                    'alpha_b': s_[12],
-                    'beta_b': s_[13],
-                    'gamma_b': s_[14],
-                    'delta_b': s_[15],
-                    'epsilon_b': s_[16],
-                    'zeta_b': s_[17],
-                    'rotation': v_[0:3,:],
-                    'translation': v_[3,:],
-                    'com': (coord_key[i]).to(device)
-                }
-    return total_par
 
 def kabsch(P: torch.Tensor, Q: torch.Tensor):
     """
@@ -935,7 +824,7 @@ def kabsch_batch(P: torch.Tensor, Q: torch.Tensor):
     # return R, t_expanded
     
     return R, t
-#
+
 def rotate_point(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, theta: torch.Tensor):
     """
     可微分的旋轉
@@ -1014,576 +903,6 @@ def rotate_points_batch(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor, D: to
 
     return C0_rot_all, D_rot_all, R_all
 
-def rebuild_backbone_block(rna_angles, output = "", mode="pred", device="cpu"):
-    # atom_info (from real case)
-    atom_info = {
-        'epsilon': {
-            'bond': torch.tensor(1.6086, requires_grad=True).to(device),
-            'angle': torch.tensor(2.1006, requires_grad=True).to(device),
-            'torsion': torch.tensor(-2.6445, requires_grad=True).to(device)
-        },
-        'zeta': {
-            'bond': torch.tensor(1.5937, requires_grad=True).to(device),
-            'angle': torch.tensor(1.7936, requires_grad=True).to(device),
-            'torsion': torch.tensor(-1.3430, requires_grad=True).to(device)
-        },
-        'alpha': {
-            'bond': torch.tensor(1.4215, requires_grad=True).to(device),
-            'angle': torch.tensor(2.1061, requires_grad=True).to(device),
-            'torsion': torch.tensor(-1.0948, requires_grad=True).to(device)
-        },
-        'beta': {
-            'bond':  torch.tensor(1.5117, requires_grad=True).to(device),
-            'angle': torch.tensor(1.9463, requires_grad=True).to(device),
-            'torsion': torch.tensor(3.0153, requires_grad=True).to(device)
-        },
-        'gamma': {
-            'bond':  torch.tensor(1.5146, requires_grad=True).to(device),
-            'angle': torch.tensor(2.0287, requires_grad=True).to(device),
-            'torsion': torch.tensor(0.9483, requires_grad=True).to(device)
-        },
-        'delta': {
-            'bond': torch.tensor(1.4169, requires_grad=True).to(device),
-            'angle': torch.tensor(1.9675, requires_grad=True).to(device),
-            'torsion': torch.tensor(1.4080, requires_grad=True).to(device)
-        }
-    }
-
-    #start_time = time.time()
-    # get residue list (include side chain)
-    backbone = [['C4\'','C3\'', 'O3\'', 'P', 'O5\'']]
-    backbone_torsion = [['beta', 'gamma', 'delta', 'epsilon', 'zeta']]
-    for i in range(len(rna_angles)-2):
-        backbone.append(['C5\'', 'C4\'', 'C3\'', 'O3\'','P', 'O5\''])
-        backbone_torsion.append(['alpha', 'beta', 'gamma', 'delta','epsilon', 'zeta'])
-    backbone.append(['C5\'', 'C4\'', 'C3\'', 'O3\''])
-    backbone_torsion.append(['alpha', 'beta', 'gamma', 'delta'])
-
-    # init start position (O5', C5', C4')
-    coords = [torch.tensor([81.663,8.952,68.429], requires_grad=True).to(device), torch.tensor([82.529,7.826,69.187], requires_grad=True).to(device), torch.tensor([83.221,6.900,68.346], requires_grad=True).to(device)]
-    types = ['P', 'O5\'', 'C5\'']
-    resnames = [rna_angles[1]['resname'], rna_angles[1]['resname'], rna_angles[1]['resname']]
-    resids = [1,1,1]
-    resid = 0
-
-    # rotation 
-    origin_point = torch.tensor([[1.0,0.0,0.0],
-                                [0.0,1.0,0.0],
-                                [0.0,0.0,1.0]],dtype=torch.float32, requires_grad=True).to(device)
-    new_coords = []
-
-    # build pseudo structure
-    for res_id, angles in rna_angles.items():
-        for idx in range(len(backbone[resid])):
-            if mode == "pred":
-                #torsion_angle = angles[backbone_torsion[resid][idx]]
-                torsion_angle = atom_info[backbone_torsion[resid][idx]]['torsion']
-                bond_angle = atom_info[backbone_torsion[resid][idx]]['angle']
-                bond_length = atom_info[backbone_torsion[resid][idx]]['bond']
-            else:
-                bond_angle = angles[backbone_torsion[resid][idx]+"_a"]
-                bond_length = angles[backbone_torsion[resid][idx]+"_b"]
-                torsion_angle = angles[backbone_torsion[resid][idx]]
-
-            new_position = calculate_next_atom_coords_torch(coords[-3], coords[-2], coords[-1], bond_length, torch.rad2deg(bond_angle), torch.rad2deg(torsion_angle) + 180)
-            coords.append(new_position)
-
-            
-            if backbone[resid][idx] in ('P', 'O5\''):
-                resids.append(resid+2)
-                resnames.append(rna_angles[resid+2]['resname'])
-            else:
-                resids.append(resid+1)
-                resnames.append(rna_angles[resid+1]['resname'])
-            types.append(backbone[resid][idx])
-
-            # add sidechain
-            if backbone[resid][idx] in 'O3\'':
-                #if False:
-                O4_ = compute_O4_prime_position_torch(coords[-4], coords[-3], coords[-2], torch.tensor(1.4572, requires_grad=True).to(device),  torch.tensor(104.06, requires_grad=True).to(device), torch.tensor(-120.04, requires_grad=True).to(device) + 90)
-                C2_ = compute_O4_prime_position_torch(coords[-1], coords[-2], coords[-3], torch.tensor(1.5284, requires_grad=True).to(device),  torch.tensor(110.16, requires_grad=True).to(device), torch.tensor(-124.08, requires_grad=True).to(device) + 90)
-                if angles['puck'] == None:
-                    puck_angle = 37.26
-                else:
-                    puck_angle = np.rad2deg(angles['puck'])
-
-                C1_ = calculate_next_atom_coords_torch(coords[-3], coords[-2], C2_, torch.tensor(1.5284, requires_grad=True).to(device), torch.tensor(96.9, requires_grad=True).to(device), torch.tensor(puck_angle, requires_grad=True).to(device) + 180)
-
-                aligned_structure = [O4_, C2_, C1_]
-                sidechain_type = ["O4\'", "C2\'", "C1\'"]
-
-                # insert to global structure
-                for insert in range(len(aligned_structure)):
-                    coords.insert(-4, aligned_structure[insert])
-                    resids.insert(-4, resid+1)
-                    resnames.insert(-4, rna_angles[resid+1]['resname'])
-                    types.insert(-4, sidechain_type[insert])
-
-        resid += 1
-    
-        #new_coords_ = torch.stack(coords)
-
-        # translation and rotation
-        res_id_index = (res_id-1) * 9
-        residue_unit = torch.stack(coords[res_id_index:res_id_index + 9])
-        resids_unit = resids[res_id_index:res_id_index + 9]
-        com = rna_angles[resids_unit[0]]['com']
-
-        translation = rna_angles[resids_unit[0]]["translation"]
-        rotation = rna_angles[resids_unit[0]]["rotation"]
-        select_index = torch.stack([residue_unit[i] for i in [0,6,8]])
-        rotation_init, translation_init = kabsch(select_index, origin_point)
-        coord_rotated = rotation @ rotation_init
-        coord_translation = rotation @ translation_init + com
-        coord_alignment = (coord_rotated @ residue_unit.T).T + coord_translation - translation
-        new_coords.append(coord_alignment)
-        new_coords_ = torch.cat(new_coords, dim = 0)
-
-    
-    #end_time = time.time()
-    #print(end_time - start_time)
-    if output!="":
-        print(f"output file with: {output}")
-        with open(output, "w") as f:
-            for i in range(len(coords)):
-
-                line = "ATOM  {serial:5d} {name:^4s} {resName:>3s} {chainID:1s}{resSeq:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bFactor:6.2f}           {element:>2s}".format(
-                    serial=i+1,
-                    name=types[i],
-                    resName=resnames[i],
-                    chainID="A",
-                    resSeq=resids[i],
-                    x=new_coords_[i][0],
-                    y=new_coords_[i][1],
-                    z=new_coords_[i][2],
-                    occupancy=1.00,
-                    bFactor=0.00,
-                    element="A"
-                )
-                f.write(line + "\n")
-    
-    return new_coords_
-
-def rebuild_backbone_block_fast(s, v, cg_model, output = "", mode="pred", device="cpu"):
-    atom_info = {
-        'epsilon': {
-            'bond': torch.tensor([1.6086], requires_grad=True).to(device),
-            'angle': torch.tensor([2.1006], requires_grad=True).to(device),
-            'torsion': torch.tensor([-2.6445], requires_grad=True).to(device)
-        },
-        'zeta': {
-            'bond': torch.tensor([1.5937], requires_grad=True).to(device),
-            'angle': torch.tensor([1.7936], requires_grad=True).to(device),
-            'torsion': torch.tensor([-1.3430], requires_grad=True).to(device)
-        },
-        'alpha': {
-            'bond': torch.tensor([1.4215], requires_grad=True).to(device),
-            'angle': torch.tensor([2.1061], requires_grad=True).to(device),
-            'torsion': torch.tensor([-1.0948], requires_grad=True).to(device)
-        },
-        'beta': {
-            'bond':  torch.tensor([1.5117], requires_grad=True).to(device),
-            'angle': torch.tensor([1.9463], requires_grad=True).to(device),
-            'torsion': torch.tensor([3.0153], requires_grad=True).to(device)
-        },
-        'gamma': {
-            'bond':  torch.tensor([1.5146], requires_grad=True).to(device),
-            'angle': torch.tensor([2.0287], requires_grad=True).to(device),
-            'torsion': torch.tensor([0.9483], requires_grad=True).to(device)
-        },
-        'delta': {
-            'bond': torch.tensor([1.4169], requires_grad=True).to(device),
-            'angle': torch.tensor([1.9675], requires_grad=True).to(device),
-            'torsion': torch.tensor([1.4080], requires_grad=True).to(device)
-        },
-        'o4': {
-            'bond': torch.tensor(1.4572, requires_grad=True).to(device),
-            'angle': torch.tensor(104.06, requires_grad=True).to(device),
-            'torsion': torch.tensor(-120.04  + 90, requires_grad=True).to(device)
-        },
-        'c2': {
-            'bond': torch.tensor(1.5284, requires_grad=True).to(device),
-            'angle': torch.tensor(110.16, requires_grad=True).to(device),
-            'torsion': torch.tensor(-124.08 + 90, requires_grad=True).to(device) 
-        },
-        'c1': {
-            'bond': torch.tensor([1.5284], requires_grad=True).to(device),
-            'angle': torch.deg2rad(torch.tensor([96.9], requires_grad=True)).to(device),
-            'torsion': torch.deg2rad(torch.tensor([37.26  + 180], requires_grad=True)).to(device)
-        }                                               
-    } 
-    #
-    # Pseudo rotation
-    origin_point = torch.tensor([[1.0,0.0,0.0],
-                                [0.0,1.0,0.0],
-                                [0.0,0.0,1.0]],dtype=torch.float32, requires_grad=True).to(device)
-    origin_point_batch = origin_point.unsqueeze(0)
-    origin_point_batch = origin_point_batch.expand(s.shape[0], -1, -1)
-    #
-    bb_index = get_first_three_indices_flat_list(cg_model['resids'])
-    resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
-    bb_coord = [torch.from_numpy(cg_model['coords'][i]) for i in bb_index]
-    # calculate COM
-    coord_key = []
-    for ck_ in range(int(len(bb_coord)/3)):
-        if ck_ == 0:
-            bb1 = bb_coord[ck_*3] * 4
-            total_num = 10
-        else:
-            bb1 = bb_coord[ck_*3] * 5
-            total_num = 11
-        bb2 = bb_coord[ck_*3 + 1] * 3
-        bb3 = bb_coord[ck_*3 + 2] * 3
-        coord_key.append((bb1 + bb2 + bb3) / total_num)
-    # 
-    com_tensor = torch.stack(coord_key).to(device)
-    torsion_tensor = s
-    translation_tensor = v[:,3,:]
-    # 
-    if mode == "pred":
-        #rotation_tensor = gram_schmidt_batch_torch(v[:,0:3,:])
-        rotation_tensor = torch.stack([gram_schmidt_torch(v_item[0:3]) for v_item in v])
-    elif mode == "ref":
-        rotation_tensor = v[:,0:3,:]
-    #
-    # Pseudo coordinates
-    if mode == "pred":
-        coords = [torch.tensor([81.663,8.952,68.429], requires_grad=True).to(device), torch.tensor([82.529,7.826,69.187], requires_grad=True).to(device), torch.tensor([83.221,6.900,68.346], requires_grad=True).to(device)]
-        coords_tensor = torch.stack(coords)
-        coords_batch = coords_tensor.unsqueeze(0)
-        coords_batch = coords_batch.expand(s.shape[0], -1, -1) 
-    
-    elif mode == "ref":
-        coords_init = torch.tensor([[0.0, 0.0, 0.0]], requires_grad=True).to(device)
-        coords_init = coords_init.unsqueeze(0)
-        coords_init = coords_init.expand(s.shape[0], -1, -1)
-        # shift position
-        shifted_tensor = torch.zeros_like(torsion_tensor[:,17])
-        shifted_tensor[1:] = torsion_tensor[:-1, 17]
-        coords_first_dist = shifted_tensor.unsqueeze(1)
-        zeros_column = torch.zeros(s.shape[0], 2, device=device)
-        coords_first = torch.cat((coords_first_dist, zeros_column), dim=1)
-        #
-        coords_second = third_point_batch_torch(coords_init.squeeze(1), coords_first, torsion_tensor[:,12].unsqueeze(1), torsion_tensor[:,6].unsqueeze(1))
-        coords_batch = torch.cat((coords_init, coords_first.unsqueeze(1), coords_second.unsqueeze(1)), dim = 1)
-        #
-        coords_begin = [torch.tensor([81.663,8.952,68.429], requires_grad=True).to(device), torch.tensor([82.529,7.826,69.187], requires_grad=True).to(device), torch.tensor([83.221,6.900,68.346], requires_grad=True).to(device)]
-        coords_begin_tensor = torch.stack(coords_begin)
-        coords_batch[0] = coords_begin_tensor
-
-    #
-    # build pseudo structure
-    if mode == "pred":
-        for unit in ["beta", "gamma", "delta"]:
-            next_position = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                                coords_batch[:,-2,:], 
-                                                                coords_batch[:,-1,:], 
-                                                                atom_info[unit]['bond'].expand(s.shape[0], -1),
-                                                                atom_info[unit]['angle'].expand(s.shape[0], -1),
-                                                                atom_info[unit]['torsion'].expand(s.shape[0], -1) + torch.pi)
-            coords_batch = torch.cat((coords_batch, next_position), dim = 1)
-
-    elif mode == "ref":
-        for unit in [1,2,3]:
-            next_position = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                                coords_batch[:,-2,:], 
-                                                                coords_batch[:,-1,:], 
-                                                                torsion_tensor[:, unit + 12].unsqueeze(1),
-                                                                torsion_tensor[:, unit + 6].unsqueeze(1),
-                                                                torsion_tensor[:, unit].unsqueeze(1) + torch.pi)
-            
-            coords_batch = torch.cat((coords_batch, next_position), dim = 1)
-    
-    # sidechain (O4', C2', C1')
-    O4_prime = compute_O4_prime_position_torch_batch(coords_batch[:,-4,:],
-                                                        coords_batch[:,-3,:],
-                                                        coords_batch[:,-2,:],
-                                                        atom_info['o4']['bond'],
-                                                        atom_info['o4']['angle'],
-                                                        atom_info['o4']['torsion']
-                                                        )
-    C2_prime = compute_O4_prime_position_torch_batch(coords_batch[:,-1,:],
-                                                        coords_batch[:,-2,:],
-                                                        coords_batch[:,-3,:],
-                                                        atom_info['c2']['bond'],
-                                                        atom_info['c2']['angle'],
-                                                        atom_info['c2']['torsion']
-                                                        )
-    C1_prime = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                        coords_batch[:,-2,:], 
-                                                        C2_prime, 
-                                                        atom_info['c1']['bond'].expand(s.shape[0], -1),
-                                                        atom_info['c1']['angle'].expand(s.shape[0], -1),
-                                                        atom_info['c1']['torsion'].expand(s.shape[0], -1))
-    coords_batch = torch.cat((coords_batch, O4_prime.unsqueeze(1), C2_prime.unsqueeze(1), C1_prime), dim = 1)
-
-    #
-    # translation and rotation
-    rotation_init, translation_init  = kabsch_batch(coords_batch[:, [0,3,5], :], origin_point_batch) # -> (l, 3, 3)
-    #
-    coord_rotated = rotation_tensor @ rotation_init # -> (l, 3, 3)
-    #
-    #coord_translation = rotation @ translation_init + com # -> (l, 3, 1)
-    translation_init_transposed = translation_init.unsqueeze(2) 
-    rotated_translation = rotation_tensor @ translation_init_transposed 
-    com_expanded = com_tensor.unsqueeze(-1) 
-    coord_translation = rotated_translation + com_expanded
-    #
-    #coord_alignment = (coord_rotated @ residue_unit.T).T + coord_translation - translation
-    #rotated_coords = coords_batch @ coord_rotated.transpose(-2, -1)
-    rotated_coords = coord_rotated @ coords_batch.permute(0, 2, 1)
-    coord_alignment = rotated_coords.permute(0, 2, 1) + coord_translation.permute(0, 2, 1) - translation_tensor.unsqueeze(1)
-    #coord_alignment = rotated_coords + coord_translation.permute(0, 2, 1) 
-    new_coords = coord_alignment.reshape(-1, 3)
-    #new_coords = coords_batch.view(-1, 3)
-    #
-    # build info list
-    resname_key_list = [str(item[0]) for item in resname_key for _ in range(9)]
-    types_list = ["P", "O5\'", "C5\'", "C4\'", "C3\'", "O3\'", "O4\'", "C2\'", "C1\'"] * s.shape[0]
-    resids_list = [item + 1 for item in range(s.shape[0]) for _ in range(9)]
-    #
-    # writefile
-    if output!="":
-        print(f"output file with: {output}")
-        with open(output, "w") as f:
-            for i in range(len(new_coords)):
-                line = "ATOM  {serial:5d} {name:^4s} {resName:>3s} {chainID:1s}{resSeq:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bFactor:6.2f}           {element:>2s}".format(
-                    serial=i+1,
-                    name=types_list[i],
-                    resName=resname_key_list[i],
-                    chainID="A",
-                    resSeq=resids_list[i],
-                    x=new_coords[i][0],
-                    y=new_coords[i][1],
-                    z=new_coords[i][2],
-                    occupancy=1.00,
-                    bFactor=0.00,
-                    element="A"
-                )
-                f.write(line + "\n")
-
-    return new_coords
-
-def rebuild_backbone_block_from_cg(s, v, cg_model, output = "", mode="pred", device="cpu"):
-    atom_info = {
-        'epsilon': {
-            'bond': torch.tensor([1.6086], requires_grad=True).to(device),
-            'angle': torch.tensor([2.1006], requires_grad=True).to(device),
-            'torsion': torch.tensor([-2.6445], requires_grad=True).to(device)
-        },
-        'zeta': {
-            'bond': torch.tensor([1.5937], requires_grad=True).to(device),
-            'angle': torch.tensor([1.7936], requires_grad=True).to(device),
-            'torsion': torch.tensor([-1.3430], requires_grad=True).to(device)
-        },
-        'alpha': {
-            'bond': torch.tensor([1.4215], requires_grad=True).to(device),
-            'angle': torch.tensor([2.1061], requires_grad=True).to(device),
-            'torsion': torch.tensor([-1.0948], requires_grad=True).to(device)
-        },
-        'beta': {
-            'bond':  torch.tensor([1.5117], requires_grad=True).to(device),
-            'angle': torch.tensor([1.9463], requires_grad=True).to(device),
-            'torsion': torch.tensor([3.0153], requires_grad=True).to(device)
-        },
-        'gamma': {
-            'bond':  torch.tensor([1.5146], requires_grad=True).to(device),
-            'angle': torch.tensor([2.0287], requires_grad=True).to(device),
-            'torsion': torch.tensor([0.9483], requires_grad=True).to(device)
-        },
-        'delta': {
-            'bond': torch.tensor([1.4169], requires_grad=True).to(device),
-            'angle': torch.tensor([1.9675], requires_grad=True).to(device),
-            'torsion': torch.tensor([1.4080], requires_grad=True).to(device)
-        },
-        'o4': {
-            'bond': torch.tensor(1.4572, requires_grad=True).to(device),
-            'angle': torch.tensor(104.06, requires_grad=True).to(device),
-            'torsion': torch.tensor(-120.04  + 90, requires_grad=True).to(device)
-        },
-        'c2': {
-            'bond': torch.tensor(1.5284, requires_grad=True).to(device),
-            'angle': torch.tensor(110.16, requires_grad=True).to(device),
-            'torsion': torch.tensor(-124.08 + 90, requires_grad=True).to(device) 
-        },
-        'c1': {
-            'bond': torch.tensor([1.5284], requires_grad=True).to(device),
-            'angle': torch.deg2rad(torch.tensor([96.9], requires_grad=True)).to(device),
-            'torsion': torch.deg2rad(torch.tensor([37.26  + 180], requires_grad=True)).to(device)
-        }                                               
-    } 
-    #
-    # Pseudo rotation
-    origin_point = torch.tensor([[1.0,0.0,0.0],
-                                [0.0,1.0,0.0],
-                                [0.0,0.0,1.0]],dtype=torch.float32, requires_grad=True).to(device)
-    origin_point_batch = origin_point.unsqueeze(0)
-    origin_point_batch = origin_point_batch.expand(s.shape[0], -1, -1)
-    #
-    bb_index = get_first_three_indices_flat_list(cg_model['resids'])
-    resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
-    bb_coord = [torch.from_numpy(cg_model['coords'][i]) for i in bb_index]
-    # calculate COM
-    coord_key = []
-    for ck_ in range(int(len(bb_coord)/3)):
-        if ck_ == 0:
-            bb1 = bb_coord[ck_*3] * 4
-            total_num = 10
-        else:
-            bb1 = bb_coord[ck_*3] * 5
-            total_num = 11
-        bb2 = bb_coord[ck_*3 + 1] * 3
-        bb3 = bb_coord[ck_*3 + 2] * 3
-        coord_key.append((bb1 + bb2 + bb3) / total_num)
-    # 
-    com_tensor = torch.stack(coord_key).to(device)
-    torsion_tensor = s
-    translation_tensor = v[:,3,:]
-    # 
-    if mode == "pred":
-        #rotation_tensor = gram_schmidt_batch_torch(v[:,0:3,:])
-        rotation_tensor = torch.stack([gram_schmidt_torch(v_item[0:3]) for v_item in v])
-    elif mode == "ref":
-        rotation_tensor = v[:,0:3,:]
-    #
-    # Pseudo coordinates
-    if mode == "pred":
-        coords = [torch.tensor([81.663,8.952,68.429], requires_grad=True).to(device), torch.tensor([82.529,7.826,69.187], requires_grad=True).to(device), torch.tensor([83.221,6.900,68.346], requires_grad=True).to(device)]
-        coords_tensor = torch.stack(coords)
-        coords_batch = coords_tensor.unsqueeze(0)
-        coords_batch = coords_batch.expand(s.shape[0], -1, -1) 
-    
-    elif mode == "ref":
-        coords_init = torch.tensor([[0.0, 0.0, 0.0]], requires_grad=True).to(device)
-        coords_init = coords_init.unsqueeze(0)
-        coords_init = coords_init.expand(s.shape[0], -1, -1)
-        # shift position
-        shifted_tensor = torch.zeros_like(torsion_tensor[:,17])
-        shifted_tensor[1:] = torsion_tensor[:-1, 17]
-        coords_first_dist = shifted_tensor.unsqueeze(1)
-        zeros_column = torch.zeros(s.shape[0], 2, device=device)
-        coords_first = torch.cat((coords_first_dist, zeros_column), dim=1)
-        #
-        coords_second = third_point_batch_torch(coords_init.squeeze(1), coords_first, torsion_tensor[:,12].unsqueeze(1), torsion_tensor[:,6].unsqueeze(1))
-        coords_batch = torch.cat((coords_init, coords_first.unsqueeze(1), coords_second.unsqueeze(1)), dim = 1)
-        #
-        coords_begin = [torch.tensor([81.663,8.952,68.429], requires_grad=True).to(device), torch.tensor([82.529,7.826,69.187], requires_grad=True).to(device), torch.tensor([83.221,6.900,68.346], requires_grad=True).to(device)]
-        coords_begin_tensor = torch.stack(coords_begin)
-        coords_batch[0] = coords_begin_tensor
-
-    #
-    # build pseudo structure
-    if mode == "pred":
-        for unit in ["beta", "gamma", "delta"]:
-            mapping = {"beta": 1, "gamma": 2, "delta": 3}
-            next_position = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                                coords_batch[:,-2,:], 
-                                                                coords_batch[:,-1,:], 
-                                                                atom_info[unit]['bond'].expand(s.shape[0], -1),
-                                                                atom_info[unit]['angle'].expand(s.shape[0], -1),
-                                                                torsion_tensor[:, mapping[unit]] + torch.pi)
-            coords_batch = torch.cat((coords_batch, next_position), dim = 1)
-        
-        # sidechain (O4', C2', C1')
-        O4_prime = compute_O4_prime_position_torch_batch(coords_batch[:,-4,:],
-                                                        coords_batch[:,-3,:],
-                                                        coords_batch[:,-2,:],
-                                                        atom_info['o4']['bond'],
-                                                        atom_info['o4']['angle'],
-                                                        atom_info['o4']['torsion']
-                                                        )
-        C2_prime = compute_O4_prime_position_torch_batch(coords_batch[:,-1,:],
-                                                        coords_batch[:,-2,:],
-                                                        coords_batch[:,-3,:],
-                                                        atom_info['c2']['bond'],
-                                                        atom_info['c2']['angle'],
-                                                        atom_info['c2']['torsion']
-                                                        )
-        C1_prime = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                        coords_batch[:,-2,:], 
-                                                        C2_prime, 
-                                                        atom_info['c1']['bond'].expand(s.shape[0], -1),
-                                                        atom_info['c1']['angle'].expand(s.shape[0], -1),
-                                                        atom_info['c1']['torsion'].expand(s.shape[0], -1))
-        coords_batch = torch.cat((coords_batch, O4_prime.unsqueeze(1), C2_prime.unsqueeze(1), C1_prime), dim = 1)
-
-    elif mode == "ref":
-        for unit in [1,2,3]:
-            next_position = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                                coords_batch[:,-2,:], 
-                                                                coords_batch[:,-1,:], 
-                                                                torsion_tensor[:, unit + 12].unsqueeze(1),
-                                                                torsion_tensor[:, unit + 6].unsqueeze(1),
-                                                                torsion_tensor[:, unit].unsqueeze(1) + torch.pi)
-            
-            coords_batch = torch.cat((coords_batch, next_position), dim = 1)
-        
-        # sidechain (O4', C2', C1')
-        O4_prime = compute_O4_prime_position_torch_batch(coords_batch[:,-4,:],
-                                                        coords_batch[:,-3,:],
-                                                        coords_batch[:,-2,:],
-                                                        atom_info['o4']['bond'],
-                                                        atom_info['o4']['angle'],
-                                                        atom_info['o4']['torsion']
-                                                        )
-        C2_prime = compute_O4_prime_position_torch_batch(coords_batch[:,-1,:],
-                                                        coords_batch[:,-2,:],
-                                                        coords_batch[:,-3,:],
-                                                        atom_info['c2']['bond'],
-                                                        atom_info['c2']['angle'],
-                                                        atom_info['c2']['torsion']
-                                                        )
-        C1_prime = calculate_next_atom_coords_batch_torch(coords_batch[:,-3,:], 
-                                                        coords_batch[:,-2,:], 
-                                                        C2_prime, 
-                                                        atom_info['c1']['bond'].expand(s.shape[0], -1),
-                                                        atom_info['c1']['angle'].expand(s.shape[0], -1),
-                                                        atom_info['c1']['torsion'].expand(s.shape[0], -1))
-        coords_batch = torch.cat((coords_batch, O4_prime.unsqueeze(1), C2_prime.unsqueeze(1), C1_prime), dim = 1)
-
-    #
-    # translation and rotation
-    first_coord = coords_batch[:, 0, :]
-    second_coord = coords_batch[:, [2, 3, 6], :].mean(dim=1, keepdim=True)
-    third_coord = coords_batch[:, [4, 7, 8], :].mean(dim=1, keepdim=True)
-    pesudo_tensor = torch.cat((first_coord.unsqueeze(1), second_coord, third_coord), dim=1)
-    rotation_init, translation_init  = kabsch_batch(pesudo_tensor, (torch.stack(bb_coord).reshape(-1, 3, 3)).to(device)) # -> (l, 3, 3)
-    #
-    coord_alignment =  (rotation_init @ coords_batch.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
-    #
-    new_coords = coord_alignment.reshape(-1, 3)
-    #new_coords = coords_batch.view(-1, 3)
-    #
-    # build info list
-    resname_key_list = [str(item[0]) for item in resname_key for _ in range(9)]
-    types_list = ["P", "O5\'", "C5\'", "C4\'", "C3\'", "O3\'", "O4\'", "C2\'", "C1\'"] * s.shape[0]
-    resids_list = [item + 1 for item in range(s.shape[0]) for _ in range(9)]
-    #
-    # writefile
-    if output!="":
-        print(f"output file with: {output}")
-        with open(output, "w") as f:
-            for i in range(len(new_coords)):
-                line = "ATOM  {serial:5d} {name:^4s} {resName:>3s} {chainID:1s}{resSeq:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bFactor:6.2f}           {element:>2s}".format(
-                    serial=i+1,
-                    name=types_list[i],
-                    resName=resname_key_list[i],
-                    chainID="A",
-                    resSeq=resids_list[i],
-                    x=new_coords[i][0],
-                    y=new_coords[i][1],
-                    z=new_coords[i][2],
-                    occupancy=1.00,
-                    bFactor=0.00,
-                    element="A"
-                )
-                f.write(line + "\n")
-
-    return new_coords
-#
-def range_loss(x, low=1.4, high=1.8):
-    return torch.relu(low - x) + torch.relu(x - high)
-#
 def align_fragment(coords_batch, cg_model, output="", device = "cpu", mode = "opt", align = True):
     bb_index = get_first_three_indices_flat_list(cg_model['resids']) # need remove
     resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
@@ -1694,7 +1013,9 @@ def align_fragment(coords_batch, cg_model, output="", device = "cpu", mode = "op
             #
             mask_index1 = (torch.nonzero(mask).squeeze())
             mask_index2 = (torch.nonzero(mask2).squeeze())
+            
             #
+            
             if mask_index1.ndim == 0 and mask_index2.ndim == 0:
                 mask_index = [mask_index1]
             elif mask_index1.ndim != 0 and mask_index2.ndim == 0:
@@ -1799,8 +1120,7 @@ def align_fragment(coords_batch, cg_model, output="", device = "cpu", mode = "op
             resids_list += list(total_key_index[resname_key[i]]["resids"]*(i+1))
         #
         print(f"output file with: {output}")
-        #file_name = (output.split("/")[-1]).split(".")[0]
-        file_name = output.split(".pdb")[0]
+        file_name = output.split(".")[0]
         with open(file_name+".pdb", "w") as f:
             for i in range(len(new_coords)):
                 line = "ATOM  {serial:5d} {name:^4s} {resName:>3s} {chainID:1s}{resSeq:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bFactor:6.2f}           {element:>2s}".format(
@@ -1819,7 +1139,7 @@ def align_fragment(coords_batch, cg_model, output="", device = "cpu", mode = "op
                 f.write(line + "\n")
         #
         gen = PsfGen()  # Suppress output since there's too much
-        gen.read_topology("all2aa/top_all36_na.rtf")
+        gen.read_topology("top_all36_na.rtf")
 
         # Set up an alias for histidine protonation states
         gen.alias_residue(top_resname="ADE", pdb_resname="A")
@@ -1841,7 +1161,402 @@ def align_fragment(coords_batch, cg_model, output="", device = "cpu", mode = "op
         gen.write_pdb(filename=file_name+".pdb")
     #
     return new_coords
-#
+
+def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode = "opt", align = True):
+    bb_index = get_first_three_indices_flat_list(cg_model['resids']) # need remove
+    resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
+    bb_coord = [torch.from_numpy(cg_model['coords'][i]) for i in bb_index]
+    bb_coord_sidechain = [torch.from_numpy(cg_model['coords'][i+3]) for i in bb_index]
+    # modification 
+    bb_coord_tensor = torch.stack(bb_coord).reshape(-1, 3, 3)
+    move_vector = calculate_movement_vector(bb_coord_tensor[:-1,2,:], bb_coord_tensor[1:,0,:])
+    bb_coord_tensor[1:,0,:] += move_vector
+    #
+    if align == True:
+        #
+        # translation and rotation
+        first_coord = coords_batch[:, 0, :]
+        second_coord = coords_batch[:, [2, 3, 4], :].mean(dim=1, keepdim=True)
+        third_coord = coords_batch[:, [5, 6, 7], :].mean(dim=1, keepdim=True)
+        pesudo_tensor = torch.cat((first_coord.unsqueeze(1), second_coord, third_coord), dim=1)
+        rotation_init, translation_init  = kabsch_batch(pesudo_tensor, (bb_coord_tensor).to(device)) # -> (l, 3, 3)
+        #
+        coord_alignment =  (rotation_init @ coords_batch.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
+        #
+        # add sidechain (with template)
+        sidechain_dict = {
+            "A":torch.tensor([[6.089, -12.681,  10.735],
+                            [7.439, -12.448,  10.596],
+                            [9.517, -11.856,  11.016],
+                            [8.284, -11.950,  11.514],
+                            [9.090, -12.683,   8.899],
+                            [9.537, -13.013,   7.683],
+                            [9.965, -12.181,   9.795],
+                            [5.671, -13.180,   9.528],
+                            [6.626, -13.287,   8.643],
+                            [7.753, -12.828,   9.304],
+                            [10e100,10e100,10e100]]),
+            "DA":torch.tensor([[6.089, -12.681,  10.735],
+                            [7.439, -12.448,  10.596],
+                            [9.517, -11.856,  11.016],
+                            [8.284, -11.950,  11.514],
+                            [9.090, -12.683,   8.899],
+                            [9.537, -13.013,   7.683],
+                            [9.965, -12.181,   9.795],
+                            [5.671, -13.180,   9.528],
+                            [6.626, -13.287,   8.643],
+                            [7.753, -12.828,   9.304],
+                            [10e100,10e100,10e100]]),
+            "C":torch.tensor([[-0.879, -25.563,   9.130],
+                            [-0.797, -25.733,   7.779],
+                            [1.433, -25.037,   9.225],
+                            [0.256, -25.202,   9.867],
+                            [0.156, -25.042,  11.093],
+                            [0.364, -25.601,   7.137],
+                            [1.504, -25.231,   7.907],
+                            [2.687, -25.068,   7.314],
+                            [10e100,10e100,10e100],
+                            [10e100,10e100,10e100],
+                            [10e100,10e100,10e100]]),
+            "DC":torch.tensor([[-0.879, -25.563,   9.130],
+                            [-0.797, -25.733,   7.779],
+                            [1.433, -25.037,   9.225],
+                            [0.256, -25.202,   9.867],
+                            [0.156, -25.042,  11.093],
+                            [0.364, -25.601,   7.137],
+                            [1.504, -25.231,   7.907],
+                            [2.687, -25.068,   7.314],
+                            [10e100,10e100,10e100],
+                            [10e100,10e100,10e100],
+                            [10e100,10e100,10e100]]),
+            "G":torch.tensor([[0.653, -29.073, 7.128],
+                              [1.370, -28.792, 8.267],
+                              [1.893, -28.690, 10.414],
+                              [0.994, -29.082,  9.530],
+                              [1.678, -28.906, 11.715],
+                              [3.475, -27.749,  8.795],
+                              [4.556, -27.177,  8.612],
+                              [3.067, -28.059, 10.088],
+                              [1.406, -28.609,  6.075],
+                              [2.529, -28.059,  6.448],
+                              [2.520, -28.168,  7.832]]),
+            "DG":torch.tensor([[0.653, -29.073, 7.128],
+                              [1.370, -28.792, 8.267],
+                              [1.893, -28.690, 10.414],
+                              [0.994, -29.082,  9.530],
+                              [1.678, -28.906, 11.715],
+                              [3.475, -27.749,  8.795],
+                              [4.556, -27.177,  8.612],
+                              [3.067, -28.059, 10.088],
+                              [1.406, -28.609,  6.075],
+                              [2.529, -28.059,  6.448],
+                              [2.520, -28.168,  7.832]]),
+            "U":torch.tensor([[8.510,  -9.500,   8.309],
+                            [7.224,  -9.974,   8.450],
+                            [8.535, -10.378,   6.154],
+                            [9.216,  -9.698,   7.131],
+                            [10.358,  -9.304,   6.964],
+                            [6.595, -10.635,   7.473],
+                            [7.255, -10.872,   6.228],
+                            [6.774, -11.447,   5.251],
+                            [10e100,10e100,10e100],
+                            [10e100,10e100,10e100],
+                            [10e100,10e100,10e100]]),
+            "DT":torch.tensor([[68.671,  91.561, -71.660],
+                              [69.402,  90.893, -70.723],
+                              [67.330,  91.851, -71.468],
+                              [66.665,  92.481, -72.292],
+                              [66.779,  91.423, -70.279],
+                              [67.453,  90.745, -69.283],
+                              [66.858,  90.425, -68.259],
+                              [68.851,  90.489, -69.572],
+                              [69.648,  89.758, -68.532],
+                              [10e100,10e100,10e100],
+                              [10e100,10e100,10e100]])
+        }
+        #
+        sidechain_align_dict = {
+            "A": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
+                            torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
+            "DA": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
+                            torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
+            "C": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
+                            torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
+            "DC": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
+                            torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
+            "G": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
+                            torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
+            "DG": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
+                            torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
+            "U": torch.stack([torch.mean(sidechain_dict["U"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["U"][[2,3,4],:],dim = 0),
+                            torch.mean(sidechain_dict["U"][[5,6,7],:],dim = 0),]),
+            "DT": torch.stack([torch.mean(sidechain_dict["DT"][[0,1],:],dim = 0),
+                            torch.mean(sidechain_dict["DT"][[2,3,4],:],dim = 0),
+                            torch.mean(sidechain_dict["DT"][[5,6,7,8],:],dim = 0),])
+        }
+        #
+        sidechain_align_tensor = torch.stack([sidechain_align_dict[x] for x in resname_key])
+        sidechain_tensor = torch.stack([sidechain_dict[x] for x in resname_key])
+        cg_align_tensor = torch.stack(bb_coord_sidechain).reshape(-1,3,3)
+        #
+        rotation_init, translation_init  = kabsch_batch(sidechain_align_tensor, cg_align_tensor) # -> (l, 3, 3)
+        sidechain_coord_alignment =  (rotation_init @ sidechain_tensor.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
+        #
+        if mode == "opt":
+            # for structure refinement
+            # check connection (O3' - P) and (C1' - N)
+            unreasonable = coord_alignment[:-1, 8, :] - coord_alignment[1:, 0, :]
+            unreasonable2 = coord_alignment[:-1, 7, :] - sidechain_coord_alignment[:-1,0,:]
+            distance_ = torch.linalg.norm(unreasonable, dim=1, keepdim=True)
+            distance_2 = torch.linalg.norm(unreasonable2, dim=1, keepdim=True)
+            mask = ((torch.abs(distance_) < 1.4) | (torch.abs(distance_) > 1.8)).all(dim=1)
+            mask2 = ((torch.abs(distance_2) < 1.4) | (torch.abs(distance_2) > 1.8)).all(dim=1)
+            #
+            mask_index1 = (torch.nonzero(mask).squeeze())
+            mask_index2 = (torch.nonzero(mask2).squeeze())
+            #
+            if mask_index1.ndim == 0 and mask_index2.ndim == 0:
+                mask_index = [mask_index1]
+            elif mask_index1.ndim != 0 and mask_index2.ndim == 0:
+                mask_index = mask_index1
+            elif mask_index1.ndim == 0 and mask_index2.ndim != 0:
+                mask_index = mask_index2
+            else:
+                mask_index = torch.unique(torch.cat((mask_index1, mask_index2)))
+            
+            #mask_index = mask_index1
+            #if mask_index.ndim == 0 :
+            #    mask_index = [mask_index]
+            #
+            theta_list = torch.linspace(-180, 180, 360)
+            for unit_i in mask_index:
+      
+                # (C1' - N)
+                new_o3, new_c1, R_  = rotate_points_batch(coord_alignment[unit_i, 0,:], coord_alignment[unit_i, 6,:], coord_alignment[unit_i, 8,:], coord_alignment[unit_i, 7,:], theta_list)
+                loss = torch.linalg.norm(new_c1 - sidechain_coord_alignment[unit_i, 0, :].unsqueeze(0), dim=1)
+                try:
+                    idx = torch.where((loss >= 1.4) & (loss <= 1.8))[0][0]
+                    coord_alignment[unit_i, :, :] = torch.matmul(R_[idx], (coord_alignment[unit_i, :,:] - coord_alignment[unit_i, 0,:]).T).T + coord_alignment[unit_i, 0,:]
+                except:
+                    #idx = torch.argmin(loss1)
+                    #print(traceback.format_exc())
+                    pass
+      
+
+                # delta (P - O3')
+                new_o3,new_c1, R_  = rotate_points_batch(coord_alignment[unit_i, 0,:], coord_alignment[unit_i, 6,:], coord_alignment[unit_i, 8,:], coord_alignment[unit_i, 7,:], theta_list)
+                loss1 = torch.linalg.norm(new_o3 - coord_alignment[unit_i + 1, 0, :].unsqueeze(0), dim=1)
+                try:
+                    idx = torch.where((loss1 >= 1.4) & (loss1 <= 1.8))[0][-1]
+                    coord_alignment[unit_i, :, :] = torch.matmul(R_[idx], (coord_alignment[unit_i, :,:] - coord_alignment[unit_i, 0,:]).T).T + coord_alignment[unit_i, 0,:]
+                    coord_alignment[unit_i, 8, :] = new_o3[idx]
+                except:
+                    idx = torch.argmin(loss1)
+                    coord_alignment[unit_i, 8, :] = new_o3[idx]
+                    #print(traceback.format_exc())
+                    pass
+      
+            new_o3, new_c1, R_  = rotate_points_batch(coord_alignment[-1, 0,:], coord_alignment[-1, 6,:], coord_alignment[-1, 8,:], coord_alignment[-1, 7,:], theta_list)
+            loss2 = torch.linalg.norm(new_c1 - sidechain_coord_alignment[-1, 0, :].unsqueeze(0), dim=1)
+            try:
+                idx = torch.where((loss2 >= 1.4) & (loss2 <= 1.8))[0][0]
+                coord_alignment[-1, :, :] = torch.matmul(R_[idx], (coord_alignment[-1, :,:] - coord_alignment[-1, 0,:]).T).T + coord_alignment[-1, 0,:]
+                #coord_alignment[-1, 8, :] = new_o3[idx]
+            except:
+                idx = torch.argmin(loss1)
+                coord_alignment[-1, :, :] = torch.matmul(R_[idx], (coord_alignment[-1, :,:] - coord_alignment[-1, 0,:]).T).T + coord_alignment[-1, 0,:]
+                #coord_alignment[-1, 8, :] = new_o3[idx]
+                #print(traceback.format_exc())
+                pass
+
+            #
+            # optimize O3'-P
+            new_o3 = move_points_batch(coord_alignment[1:,0,:], coord_alignment[:-1,5,:], coord_alignment[:-1,8,:])
+            coord_alignment[:-1,8,:] = new_o3
+            #print(torch.linalg.norm(coord_alignment[:-1,5,:] - coord_alignment[:-1,8,:], dim=1,keepdim=True))
+            #print(torch.linalg.norm(coord_alignment[1:,0,:] - coord_alignment[:-1,8,:], dim=1,keepdim=True))
+    else:
+        bb_index = get_first_three_indices_flat_list(cg_model['resids']) # need remove
+        resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
+        coord_alignment = coords_batch
+    #
+    coord_alignment_ = torch.cat([coord_alignment, sidechain_coord_alignment], dim = 1)
+    #
+    new_coords = coord_alignment_.reshape(-1, 3)
+    mask = (abs(new_coords) < 1e8).any(dim=1)
+    new_coords = new_coords[mask]
+    #
+    # writefile
+    if output!="":
+        # build info list
+        total_key_index = {
+            "A": {
+                "resids": np.array([1] *19),
+                "resname": ["A"] * 19,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N9', 'C4', 'C2', 'N3', 'C6', 'N6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "DA": {
+                "resids": np.array([1] *19),
+                "resname": ["DA"] * 19,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N9', 'C4', 'C2', 'N3', 'C6', 'N6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "C": {
+                "resids": np.array([1] *17),
+                "resname": ["C"] * 17,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'N4']
+            },
+            "DC": {
+                "resids": np.array([1] *17),
+                "resname": ["DC"] * 17,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'N4']
+            },
+            "G": {
+                "resids": np.array([1] *20),
+                "resname": ["G"] * 20,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N9', 'C4', 'C2', 'N3', 'N2', 'C6', 'O6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "DG": {
+                "resids": np.array([1] *20),
+                "resname": ["DG"] * 20,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N9', 'C4', 'C2', 'N3', 'N2', 'C6', 'O6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "U": {
+                "resids": np.array([1] *17),
+                "resname": ["U"] * 17,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'O4']
+            },
+            "DT": {
+                "resids": np.array([1] *18),
+                "resname": ["DT"] * 18,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N1', 'C6', 'C2', 'O2', 'N3', 'C4', 'O4', 'C5', 'C5M']
+            }
+
+        }
+        resname_key_list = []
+        types_list = []
+        resids_list = []
+        for i in range(len(resname_key)):
+            resname_key_list += total_key_index[resname_key[i]]["resname"]
+            types_list += total_key_index[resname_key[i]]["atom_list"]
+            resids_list += list(total_key_index[resname_key[i]]["resids"]*(i+1))
+
+        #
+        print(f"output file with: {output}")
+        #file_name = (output.split("/")[-1]).split(".")[0]
+        file_name = output.split(".pdb")[0]
+        with open(file_name+".pdb", "w") as f:
+                for i in range(len(new_coords)):
+                    line = "ATOM  {serial:5d} {name:^4s} {resName:>3s} {chainID:1s}{resSeq:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bFactor:6.2f}           {element:>2s}".format(
+                        serial=i+1,
+                        name=types_list[i],
+                        resName=resname_key_list[i],
+                        chainID="A",
+                        resSeq=resids_list[i],
+                        x=new_coords[i][0],
+                        y=new_coords[i][1],
+                        z=new_coords[i][2],
+                        occupancy=1.00,
+                        bFactor=0.00,
+                        element="A"
+                    )
+                    f.write(line + "\n")
+        #
+
+        gen = PsfGen(output="/dev/null")  # Suppress output since there's too much
+        gen.read_topology("top_all36_na.rtf")
+
+        # Set up name
+        gen.alias_residue(top_resname="ADE", pdb_resname="A")
+        gen.alias_residue(top_resname="GUA", pdb_resname="G")
+        gen.alias_residue(top_resname="CYT", pdb_resname="C")
+        gen.alias_residue(top_resname="URA", pdb_resname="U")
+        gen.alias_residue(top_resname="ADE", pdb_resname="DA")
+        gen.alias_residue(top_resname="GUA", pdb_resname="DG")
+        gen.alias_residue(top_resname="CYT", pdb_resname="DC")
+        gen.alias_residue(top_resname="THY", pdb_resname="DT")
+
+        # Read protein
+        if "DT" in resname_key_list:
+            gen.add_segment(segid="A", pdbfile=file_name+".pdb")
+            uniq_resid = list(set(resids_list))
+            for i in uniq_resid:
+                target = [("A",str(i))]
+                gen.patch(patchname='DEO5', targets = target) 
+        else:
+            gen.add_segment(segid="A", pdbfile=file_name+".pdb")
+            #gen.add_segment(segid="A", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")
+        gen.read_coords(segid="A", filename=file_name+".pdb")
+
+        # Regenerate
+        gen.regenerate_angles()
+        gen.regenerate_dihedrals()
+        gen.guess_coords()
+
+        # Write
+        gen.write_psf(filename=file_name+".psf")
+        gen.write_pdb(filename=file_name+".pdb")
+        time.sleep(0.5)
+    #
+    return new_coords
+
+def move_points_batch(A, B, C, target_dist=1.61, ratio=0.54):
+    """
+    A, B, C: (L, 3)
+    修正：確保 AC' 的長度精確等於 target_dist
+    """
+    # 1. 計算向量 AB 與其長度
+    v = B - A
+    v_norm = torch.norm(v, dim=1, keepdim=True)
+    u = v / (v_norm + 1e-8) # 單位向量
+    
+    # 2. 根據比例計算基準點 M
+    M = (1.0 - ratio) * A + ratio * B
+    
+    # 3. 計算垂直方向 w_dir
+    # 我們需要知道 C 相對於 AB 直線的方向
+    AC = C - A
+    proj_dist = torch.sum(AC * u, dim=1, keepdim=True)
+    P = A + proj_dist * u
+    w_vec = C - P 
+    w_norm = torch.norm(w_vec, dim=1, keepdim=True)
+    w_dir = w_vec / (w_norm + 1e-8)
+    
+    # 4. 【關鍵修正】計算從 A 到 M 的實際距離
+    # 如果 M 在 0.58 處，dist_AM = v_norm * 0.58
+    dist_AM = v_norm * ratio
+    
+    # 5. 根據畢氏定理計算目標高度 h
+    # h^2 + dist_AM^2 = target_dist^2
+    h_sq = (target_dist ** 2) - (dist_AM ** 2)
+    
+    # 6. 判斷與合成
+    mask = h_sq > 0
+    
+    # 如果條件允許，計算能讓 AC' = target_dist 的高度
+    w_target = torch.sqrt(torch.clamp(h_sq, min=0.0)) * w_dir
+    
+    # 如果 h_sq <= 0 (代表 A 到 M 的距離已經超過 target_dist)，則保留原垂直位移
+    final_w = torch.where(mask, w_target, w_vec)
+    
+    C_prime = M + final_w
+    
+    return C_prime
+
 def calculate_movement_vector(A: torch.Tensor, B: torch.Tensor, distance_increase: float = 0.5) -> torch.Tensor:
     """
     計算將點 B 沿著向量 AB 的方向平移特定距離 (distance_increase)
@@ -1895,177 +1610,430 @@ def calculate_movement_vector(A: torch.Tensor, B: torch.Tensor, distance_increas
     # 因為當 length_AB 接近 0 時，unit_vector 雖然是有限值（0 / epsilon），但 movement_vector 仍然很小。
     # 這裡只返回標準的計算結果，因為 epsilon 處理已經足夠：
     return movement_vector
-#
-def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode = "opt", align = True):
+
+def compute_bond_angle_degrees(A, B, C):
+    """
+    計算 A-B-C 三點之間的夾角 (Degrees)。
+    Input: A, B, C 各為 (B, 3) 的 Tensor
+    Output: (B, 1) 的 Tensor，範圍在 [0, 180]
+    """
+    # 1. 建立從頂點 B 出發的兩個向量
+    u = A - B
+    v = C - B
+
+    # 2. 計算點積 (Dot product)
+    # dim=-1 表示在最後一個維度 (XYZ) 做運算
+    dot_product = torch.sum(u * v, dim=-1)
+
+    # 3. 計算向量長度 (L2 Norm)
+    # 加上 eps=1e-8 防止除以零（當點重合時）
+    u_norm = torch.norm(u, dim=-1)
+    v_norm = torch.norm(v, dim=-1)
+
+    # 4. 計算 Cosine 值
+    cosine_theta = dot_product / (u_norm * v_norm + 1e-8)
+
+    # 5. 數值截斷 (避免浮點數誤差導致超過 1 或 小於 -1，這會讓 acos 噴 NaN)
+    cosine_theta = torch.clamp(cosine_theta, -1.0, 1.0)
+
+    # 6. 轉為角度
+    radians = torch.acos(cosine_theta)
+    degrees = torch.rad2deg(radians)
+
+    return degrees
+
+def calculate_torsion_angle(A, B, C, D):
+    """
+    計算四點 A, B, C, D 形成的 Torsion Angle (Dihedral Angle)
+    Input: A, B, C, D 均為 (B, 3) 的 torch.Tensor
+    Output: angle 為 (B, 1) 的 torch.Tensor，單位為弧度 (radians)
+    """
+    # 1. 建立向量
+    b1 = A - B
+    b2 = C - B
+    b3 = D - C
+
+    # 2. 計算法向量 (Normal vectors)
+    # n1 為平面 ABC 的法向量, n2 為平面 BCD 的法向量
+    n1 = torch.cross(b1, b2, dim=-1)
+    n2 = torch.cross(b2, b3, dim=-1)
+
+    # 3. 正規化法向量 (增加數值穩定性)
+    n1 = torch.nn.functional.normalize(n1, dim=-1)
+    n2 = torch.nn.functional.normalize(n2, dim=-1)
+    
+    # 4. 建立正交基準以計算帶正負號的角度
+    # 我們需要一個與 n1 垂直且在平面內的向量 m1
+    b2_norm = torch.nn.functional.normalize(b2, dim=-1)
+    m1 = torch.cross(n1, b2_norm, dim=-1)
+
+    # 5. 使用 atan2(y, x) 計算角度
+    # x 是兩個法向量的點積 (cos)
+    # y 是 n1 與 n2 叉積後在 b2 方向上的投影 (sin)
+    x = torch.sum(n1 * n2, dim=-1)
+    y = torch.sum(m1 * n2, dim=-1)
+
+    angle = torch.rad2deg(torch.atan2(y, x))
+    
+    return angle.unsqueeze(-1)
+
+def rotate_point_axis(A, B, C, theta_deg = 180):
+    """
+    將點 C 繞著由 A 指向 B 的軸旋轉 theta_deg 度。
+    
+    Input:
+        A, B, C: 點座標，形狀為 (B, 3)
+        theta_deg: 旋轉角度（角度制），可以是純量或形狀為 (B, 1) 的 Tensor
+    Output:
+        C_new: 旋轉後的座標 (B, 3)
+    """
+    # 角度轉弧度
+    theta = theta_deg * (torch.pi / 180.0)
+    if not isinstance(theta, torch.Tensor):
+        theta = torch.tensor(theta)
+    
+    # 1. 定義單位旋轉軸 k
+    axis = B - A
+    k = torch.nn.functional.normalize(axis, dim=-1) # (B, 3)
+
+    # 2. 將 C 平移到以 A 為原點的座標系
+    v = C - A # (B, 3)
+
+    # 3. 準備公式所需的各個項
+    # 計算外積 (k x v)
+    k_cross_v = torch.cross(k, v, dim=-1) # (B, 3)
+    
+    # 計算內積 (k ‧ v)
+    k_dot_v = torch.sum(k * v, dim=-1, keepdim=True) # (B, 1)
+
+    # 4. 羅德里格旋轉公式
+    # v_new = v*cosθ + (k x v)*sinθ + k*(k ‧ v)*(1 - cosθ)
+    cos_t = torch.cos(theta)
+    sin_t = torch.sin(theta)
+    
+    v_new = (v * cos_t + 
+             k_cross_v * sin_t + 
+             k * k_dot_v * (1 - cos_t))
+
+    # 5. 平移回世界座標
+    C_new = v_new + A
+
+    return C_new
+
+def compute_H_S(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Args:
+        x: tensor of shape (B, 1)
+    Returns:
+        H: tensor of shape (B, 1)
+        S: tensor of shape (B, 1)
+    """
+    # Step 1: theta = asin(x / 2.62)
+    theta = torch.asin(x / 2.62)
+
+    # Step 2: length1 = tan(theta) * 0.998
+    length1 = torch.tan(theta) * 0.998
+
+    # Step 3: length1_1
+    length1_1 = 0.998 / torch.cos(theta) - 1.408
+
+    # Step 3: length2 = sqrt(length1^2 - 1.25^2)
+    length2 = torch.sqrt(length1_1 ** 2 + 0.76 ** 2)
+
+    # Step 4: 用 Heron's formula 計算面積 A（三邊 a=1.25, b=length1, c=length2）
+    a, b, c = 1.25, length1, length2
+    s = (a + b + c) / 2
+    A = torch.sqrt(s * (s - a) * (s - b) * (s - c))
+
+    # Step 5: 垂高 H = A * 2 / length1
+    H = A * 2 / length1
+
+    # Step 6: 平移 S = sqrt(1.25^2 - H^2)
+    S = torch.sqrt(1.25 ** 2 - H ** 2)
+
+    return H, S
+
+def compute_H_S2(x: torch.Tensor):
+    """
+    根據給定邏輯計算 H 與 S
+    Input: x (B, 1)
+    Output: H (B, 1), S (B, 1)
+    """
+    eps = 1e-8 # 防止分母為 0 或 sqrt 出現負值
+    
+    # 預計算常數
+    c1 = 2.62
+    c2 = 1.25
+    c3 = 0.76
+    
+    # Length2 = ((2.62/x) * (X-1.25)) – 1.43
+    length2 = ((c1 / (x + eps)) * (x - c2)) - 1.43
+    
+    # Length3 = (x / Sqrt(2.62**2 – x**2)) * Length2
+    # 注意：這裡 x 的值必須小於 2.62 否則會產生 NaN
+    denom3 = torch.sqrt(torch.clamp(c1**2 - x**2, min=eps))
+    length3 = (x / denom3) * length2
+    
+    # Length4 = sqrt(((2.62/x) * (X-1.25)) **2 - (X-1.25)**2)
+    term4_1 = (c1 / (x + eps)) * (x - c2)
+    term4_2 = x - c2
+    length4 = torch.sqrt(torch.clamp(term4_1**2 - term4_2**2, min=0))
+    
+    # S = Length4 – ((2.62/x) * Length3)
+    s = length4 - ((c1 / (x + eps)) * length3)
+    
+    # H = sqrt(0.76**2 - Length3**2)
+    # 注意：Length3 的絕對值必須小於 0.76
+    h = torch.sqrt(torch.clamp(c3**2 - length3**2, min=0))
+    
+    return h, s
+
+# rebuild model from martini to AA
+def rebuild2aa(coords_batch, cg_model, output="", device = "cpu"):
     bb_index = get_first_three_indices_flat_list(cg_model['resids']) # need remove
     resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
     bb_coord = [torch.from_numpy(cg_model['coords'][i]) for i in bb_index]
     bb_coord_sidechain = [torch.from_numpy(cg_model['coords'][i+3]) for i in bb_index]
+    
     # modification 
     bb_coord_tensor = torch.stack(bb_coord).reshape(-1, 3, 3)
     move_vector = calculate_movement_vector(bb_coord_tensor[:-1,2,:], bb_coord_tensor[1:,0,:])
     bb_coord_tensor[1:,0,:] += move_vector
-    #
-    if align == True:
-        #
-        # translation and rotation
-        first_coord = coords_batch[:, 0, :]
-        second_coord = coords_batch[:, [2, 3, 4], :].mean(dim=1, keepdim=True)
-        third_coord = coords_batch[:, [5, 6, 7], :].mean(dim=1, keepdim=True)
-        pesudo_tensor = torch.cat((first_coord.unsqueeze(1), second_coord, third_coord), dim=1)
-        rotation_init, translation_init  = kabsch_batch(pesudo_tensor, (bb_coord_tensor).to(device)) # -> (l, 3, 3)
-        #
-        coord_alignment =  (rotation_init @ coords_batch.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
-        #
-        # add sidechain (with template)
-        sidechain_dict = {
-            "A":torch.tensor([[6.089, -12.681,  10.735],
-                            [7.439, -12.448,  10.596],
-                            [9.517, -11.856,  11.016],
-                            [8.284, -11.950,  11.514],
-                            [9.090, -12.683,   8.899],
-                            [9.537, -13.013,   7.683],
-                            [9.965, -12.181,   9.795],
-                            [5.671, -13.180,   9.528],
-                            [6.626, -13.287,   8.643],
-                            [7.753, -12.828,   9.304],
-                            [10e100,10e100,10e100]]),
-            "C":torch.tensor([[-0.879, -25.563,   9.130],
-                            [-0.797, -25.733,   7.779],
-                            [1.433, -25.037,   9.225],
-                            [0.256, -25.202,   9.867],
-                            [0.156, -25.042,  11.093],
-                            [0.364, -25.601,   7.137],
-                            [1.504, -25.231,   7.907],
-                            [2.687, -25.068,   7.314],
-                            [10e100,10e100,10e100],
-                            [10e100,10e100,10e100],
-                            [10e100,10e100,10e100]]),
-            "G":torch.tensor([[0.653, -29.073, 7.128],
-                              [1.370, -28.792, 8.267],
-                              [1.893, -28.690, 10.414],
-                              [0.994, -29.082,  9.530],
-                              [1.678, -28.906, 11.715],
-                              [3.475, -27.749,  8.795],
-                              [4.556, -27.177,  8.612],
-                              [3.067, -28.059, 10.088],
-                              [1.406, -28.609,  6.075],
-                              [2.529, -28.059,  6.448],
-                              [2.520, -28.168,  7.832]]),
-            "U":torch.tensor([[8.510,  -9.500,   8.309],
-                            [7.224,  -9.974,   8.450],
-                            [8.535, -10.378,   6.154],
-                            [9.216,  -9.698,   7.131],
-                            [10.358,  -9.304,   6.964],
-                            [6.595, -10.635,   7.473],
-                            [7.255, -10.872,   6.228],
-                            [6.774, -11.447,   5.251],
-                            [10e100,10e100,10e100],
-                            [10e100,10e100,10e100],
-                            [10e100,10e100,10e100]])
-        }
-        #
-        sidechain_align_dict = {
-            "A": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
-                            torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
-                            torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
-            "C": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
-                            torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
-                            torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
-            "G": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
-                            torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
-                            torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
-            "U": torch.stack([torch.mean(sidechain_dict["U"][[0,1],:],dim = 0),
-                            torch.mean(sidechain_dict["U"][[2,3,4],:],dim = 0),
-                            torch.mean(sidechain_dict["U"][[5,6,7],:],dim = 0),])
-        }
-        #
-        sidechain_align_tensor = torch.stack([sidechain_align_dict[x] for x in resname_key])
-        sidechain_tensor = torch.stack([sidechain_dict[x] for x in resname_key])
-        cg_align_tensor = torch.stack(bb_coord_sidechain).reshape(-1,3,3)
-        #
-        rotation_init, translation_init  = kabsch_batch(sidechain_align_tensor, cg_align_tensor) # -> (l, 3, 3)
-        sidechain_coord_alignment =  (rotation_init @ sidechain_tensor.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
-        #
-        if mode == "opt":
-            # for structure refinement
-            # check connection (O3' - P) and (C1' - N)
-            unreasonable = coord_alignment[:-1, 8, :] - coord_alignment[1:, 0, :]
-            unreasonable2 = coord_alignment[:-1, 7, :] - sidechain_coord_alignment[:-1,0,:]
-            distance_ = torch.linalg.norm(unreasonable, dim=1, keepdim=True)
-            distance_2 = torch.linalg.norm(unreasonable2, dim=1, keepdim=True)
-            mask = ((torch.abs(distance_) < 1.4) | (torch.abs(distance_) > 1.8)).all(dim=1)
-            mask2 = ((torch.abs(distance_2) < 1.4) | (torch.abs(distance_2) > 1.8)).all(dim=1)
-            #
-            mask_index1 = (torch.nonzero(mask).squeeze())
-            mask_index2 = (torch.nonzero(mask2).squeeze())
-            #
-            if mask_index1.ndim == 0 and mask_index2.ndim == 0:
-                mask_index = [mask_index1]
-            elif mask_index1.ndim != 0 and mask_index2.ndim == 0:
-                mask_index = mask_index1
-            elif mask_index1.ndim == 0 and mask_index2.ndim != 0:
-                mask_index = mask_index2
-            else:
-                mask_index = torch.unique(torch.cat((mask_index1, mask_index2)))
-            
-            #mask_index = mask_index1
-            #if mask_index.ndim == 0 :
-            #    mask_index = [mask_index]
-            #
-            theta_list = torch.linspace(-180, 180, 360)
-            for unit_i in mask_index:
-      
-                # (C1' - N)
-                new_o3, new_c1, R_  = rotate_points_batch(coord_alignment[unit_i, 0,:], coord_alignment[unit_i, 6,:], coord_alignment[unit_i, 8,:], coord_alignment[unit_i, 7,:], theta_list)
-                loss = torch.linalg.norm(new_c1 - sidechain_coord_alignment[unit_i, 0, :].unsqueeze(0), dim=1)
-                try:
-                    idx = torch.where((loss >= 1.4) & (loss <= 1.8))[0][0]
-                    coord_alignment[unit_i, :, :] = torch.matmul(R_[idx], (coord_alignment[unit_i, :,:] - coord_alignment[unit_i, 0,:]).T).T + coord_alignment[unit_i, 0,:]
-                except:
-                    #idx = torch.argmin(loss1)
-                    print(traceback.format_exc())
-                    pass
-      
 
-                # delta (P - O3')
-                new_o3,new_c1, R_  = rotate_points_batch(coord_alignment[unit_i, 0,:], coord_alignment[unit_i, 6,:], coord_alignment[unit_i, 8,:], coord_alignment[unit_i, 7,:], theta_list)
-                loss1 = torch.linalg.norm(new_o3 - coord_alignment[unit_i + 1, 0, :].unsqueeze(0), dim=1)
-                try:
-                    idx = torch.where((loss1 >= 1.4) & (loss1 <= 1.8))[0][-1]
-                    coord_alignment[unit_i, :, :] = torch.matmul(R_[idx], (coord_alignment[unit_i, :,:] - coord_alignment[unit_i, 0,:]).T).T + coord_alignment[unit_i, 0,:]
-                    coord_alignment[unit_i, 8, :] = new_o3[idx]
-                except:
-                    idx = torch.argmin(loss1)
-                    coord_alignment[unit_i, 8, :] = new_o3[idx]
-                    print(traceback.format_exc())
-                    pass
-      
-            new_o3, new_c1, R_  = rotate_points_batch(coord_alignment[-1, 0,:], coord_alignment[-1, 6,:], coord_alignment[-1, 8,:], coord_alignment[-1, 7,:], theta_list)
-            loss2 = torch.linalg.norm(new_c1 - sidechain_coord_alignment[-1, 0, :].unsqueeze(0), dim=1)
+    #
+    # add sidechain (with template)
+    sidechain_dict = {
+        "A":torch.tensor([[0.158,  0.029,  1.803],  # 'N9' 
+                        [0.056,  -0.32,  3.126], # 'C4'
+                        [-0.617, -1.206, 5.136], # 'C2'
+                        [-0.792, -1.051, 3.841], # 'N3'
+                        [1.29,   0.091,  5.156], # 'C6'
+                        [2.344,  0.664,  5.846], # 'N6'
+                        [0.391,  -0.656, 5.787 ], # 'N1'
+                        [1.265,  0.813,  1.672], # 'C8'
+                        [1.843,  0.963,  2.828], # 'N7'
+                        [1.143,  0.292,  3.773], # 'C5'
+                        [10e100,10e100,10e100], # mask
+                        [-0.755, -0.367, 0.729] # 'C1''
+                        ]),
+        "DA":torch.tensor([[0.158,  0.029,  1.803],  # 'N9' 
+                        [0.056,  -0.32,  3.126], # 'C4'
+                        [-0.617, -1.206, 5.136], # 'C2'
+                        [-0.792, -1.051, 3.841], # 'N3'
+                        [1.29,   0.091,  5.156], # 'C6'
+                        [2.344,  0.664,  5.846], # 'N6'
+                        [0.391,  -0.656, 5.787 ], # 'N1'
+                        [1.265,  0.813,  1.672], # 'C8'
+                        [1.843,  0.963,  2.828], # 'N7'
+                        [1.143,  0.292,  3.773], # 'C5'
+                        [10e100,10e100,10e100], # mask
+                        [-0.755, -0.367, 0.729] # 'C1''
+                        ]),
+        "C":torch.tensor([[-0.036, -0.47,  2.453 ], # 'N1' 
+                        [0.087,  -1.399, 3.442], # 'C6'
+                        [1.467,  0.945,  3.535], # 'N3'
+                        [0.652,  0.683,  2.514], # 'C2'
+                        [0.529,  1.504,  1.62], # 'O2'
+                        [0.916,  -1.151, 4.483], # 'C5'
+                        [1.62,   0.07,   4.52], # 'C4'
+                        [2.464,  0.35,   5.569 ], # 'N4'
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [-0.924, -0.729, 1.317 ] # 'C1''
+                        ]),
+        "DC":torch.tensor([[-0.036, -0.47,  2.453 ], # 'N1' 
+                        [0.087,  -1.399, 3.442], # 'C6'
+                        [1.467,  0.945,  3.535], # 'N3'
+                        [0.652,  0.683,  2.514], # 'C2'
+                        [0.529,  1.504,  1.62], # 'O2'
+                        [0.916,  -1.151, 4.483], # 'C5'
+                        [1.62,   0.07,   4.52], # 'C4'
+                        [2.464,  0.35,   5.569 ], # 'N4'
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [-0.924, -0.729, 1.317 ] # 'C1''
+                        ]),
+        "G":torch.tensor([[-0.297, 0.162,  -1.534], # 'N9'
+                            [-0.226, -0.134, -2.868], # 'C4'
+                            [0.459,  -0.934, -4.923], # 'C2'
+                            [0.649,  -0.8,   -3.63], # 'N3'
+                            [1.384,  -1.626, -5.664], # 'N2'
+                            [-1.556, 0.279,  -4.846], # 'C6'
+                            [-2.534, 0.755,  -5.397], # 'O6'
+                            [-0.626, -0.401, -5.551], # 'N1'
+                            [-1.44,  0.88,   -1.334], # 'C8'
+                            [-2.066, 1.037,  -2.464], # 'N7'
+                            [-1.364, 0.431,  -3.453], # 'C5'
+                            [0.675,  -0.22,  -0.507] # 'C1''
+                            ]), 
+        "DG":torch.tensor([[-0.297, 0.162,  -1.534], # 'N9'
+                            [-0.226, -0.134, -2.868], # 'C4'
+                            [0.459,  -0.934, -4.923], # 'C2'
+                            [0.649,  -0.8,   -3.63], # 'N3'
+                            [1.384,  -1.626, -5.664], # 'N2'
+                            [-1.556, 0.279,  -4.846], # 'C6'
+                            [-2.534, 0.755,  -5.397], # 'O6'
+                            [-0.626, -0.401, -5.551], # 'N1'
+                            [-1.44,  0.88,   -1.334], # 'C8'
+                            [-2.066, 1.037,  -2.464], # 'N7'
+                            [-1.364, 0.431,  -3.453], # 'C5'
+                            [0.675,  -0.22,  -0.507] # 'C1''
+                            ]),
+        "U":torch.tensor([[0.028,  0.464,  2.451], # 'N1' 
+                        [-0.07,  1.384,  3.459], # 'C6'
+                        [-1.515, -0.936, 3.517], # 'N3'
+                        [-0.69,  -0.671, 2.486], # 'C2'
+                        [-0.587, -1.474, 1.58], # 'O2'
+                        [-0.894, 1.146,  4.502], # 'C5'
+                        [-1.641, -0.055, 4.53 ], # 'C4'
+                        [-2.391, -0.292, 5.46], # 'O4'
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [0.922,  0.723,  1.319] # 'C1''
+                        ]), 
+        "DT":torch.tensor([[1.164,  -2.047, 0.989], # 'N1' 
+                            [-0.013, -2.784, 0.958], # 'C6'
+                            [2.333,  -2.544, 0.374], # 'C2'
+                            [3.41,   -1.945, 0.363], # 'O2'
+                            [2.194,  -3.793, -0.24], # 'N3'
+                            [1.047,  -4.57,  -0.3], # 'C4'
+                            [0.995,  -5.663, -0.857], # 'O4'
+                            [-0.143, -3.98,  0.369], # 'C5'
+                            [-1.42,  -4.757, 0.347], # 'C5M / C7'
+                            [10e100,10e100,10e100], # mask
+                            [10e100,10e100,10e100], # mask
+                            [1.157,  -0.778, 1.657], # 'C1''
+                            ])
+    }
+    #
+    sidechain_align_dict = {
+        "A": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
+        "DA": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
+        "C": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
+        "DC": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
+        "G": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
+        "DG": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
+        "U": torch.stack([torch.mean(sidechain_dict["U"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["U"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["U"][[5,6,7],:],dim = 0),]),
+        "DT": torch.stack([torch.mean(sidechain_dict["DT"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["DT"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["DT"][[5,6,7,8],:],dim = 0),])
+    }
+    #
+    sidechain_align_tensor = torch.stack([sidechain_align_dict[x] for x in resname_key])
+    sidechain_tensor = torch.stack([sidechain_dict[x] for x in resname_key])
+    cg_align_tensor = torch.stack(bb_coord_sidechain).reshape(-1,3,3)
+    #
+    rotation_init, translation_init  = kabsch_batch(sidechain_align_tensor, cg_align_tensor) # -> (l, 3, 3)
+    sidechain_coord_alignment =  (rotation_init @ sidechain_tensor.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
+    
+    # C1' align
+    bb_coord_tensor[:,0,:] = sidechain_coord_alignment[:,-1,:]
+    #
+    # sugar alignment (C1'-BB2-BB3)
+    first_coord = coords_batch[:, 7, :]
+    second_coord = coords_batch[:, [2, 3, 4], :].mean(dim=1, keepdim=True)
+    third_coord = coords_batch[:, [5, 6, 7], :].mean(dim=1, keepdim=True)
+    pesudo_tensor = torch.cat((first_coord.unsqueeze(1), second_coord, third_coord), dim=1)
+    rotation_init, translation_init  = kabsch_batch(pesudo_tensor, (bb_coord_tensor).to(device)) # -> (l, 3, 3)
+    #
+    coord_alignment =  (rotation_init @ coords_batch.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
+    #
+    # optimization processing (delta torsion)
+    error_p = torch.where((compute_bond_angle_degrees(coord_alignment[:-1,4,:],coord_alignment[:-1,5,:],coord_alignment[1:,0,:]) < 90))[0]
+    coord_alignment[error_p + 1, 0, :] = rotate_point_axis(coord_alignment[error_p,5,:], coord_alignment[error_p+1,1,:], coord_alignment[error_p+1,0,:])
+
+    # optimization processing (P - similar triangles)
+    cross_index = torch.where(torch.linalg.norm(coord_alignment[:-1,5,:]- coord_alignment[1:,2,:], dim=1) < 5)[0]
+    new_p = move_points_batch(coord_alignment[:-1,5,:][cross_index,:], coord_alignment[1:,2,:][cross_index,:], coord_alignment[1:,0,:][cross_index,:], target_dist=2.62, ratio=0.5)
+    coord_alignment[1:,0,:][cross_index,:] = new_p
+
+    print(coord_alignment.shape[0])
+    #
+    if True:
+        # optimization processing (O3', O5' - similar triangles) project to AB by ratio
+        O3PO5_space = torch.zeros(coord_alignment.shape[0]-1, 5, 3)
+        distance_v = coord_alignment[1:,2,:] - coord_alignment[:-1,5,:]
+        O3PO5_space[:,1,0] = torch.linalg.norm(distance_v, dim=1)
+        O3PO5_space[:,2,0] = O3PO5_space[:,1,0] / 2
+        O3PO5_space[:,2,1] = torch.sqrt(2.62**2 - O3PO5_space[:,2,0]**2)
+        # 
+        H_, S_ = compute_H_S(O3PO5_space[:,1,0]/2)
+        # cross chain
+        cross_chain_mask = torch.where(torch.isnan(H_) == False)[0]
+        #
+        # ignore chain
+        # 
+        O3PO5_space[:,3,1] = O3PO5_space[:,2,1] - 0.998
+        O3PO5_space[:,4,1] = O3PO5_space[:,2,1] - 0.998
+        #
+        O3PO5_space[:,3,0] = O3PO5_space[:,2,0] - S_
+        O3PO5_space[:,4,0] = O3PO5_space[:,2,0] + S_
+        #
+        O3PO5_space[:,3,2] = H_
+        O3PO5_space[:,4,2] = - H_
+        #        
+        pesudo_tensor_o3o5 = torch.cat((coord_alignment[:-1,5,:][cross_chain_mask,:].unsqueeze(1), coord_alignment[1:,2,:][cross_chain_mask,:].unsqueeze(1), coord_alignment[1:,0,:][cross_chain_mask,:].unsqueeze(1)), dim=1)
+        rotation_o3o5, translation_o3o5 = kabsch_batch(O3PO5_space[:,:3,:][cross_chain_mask,:,:], pesudo_tensor_o3o5)
+        new_o3o5 =  (rotation_o3o5 @ O3PO5_space[:,-2:,:][cross_chain_mask,:,:].permute(0, 2, 1)).permute(0, 2, 1) + translation_o3o5.unsqueeze(1)
+        
+        coord_alignment[:-1, 8, :][cross_chain_mask,:] = new_o3o5[:,0,:]
+        coord_alignment[1:, 1, :][cross_chain_mask,:] = new_o3o5[:,1,:]
+
+        # check clash (O5'-C5'-C4')
+        error_o5 = torch.where((compute_bond_angle_degrees(coord_alignment[1:,1,:],coord_alignment[1:,2,:],coord_alignment[1:,4,:]) > 145))[0]
+        if len(error_o5) != 0:
+            # nan exist then pass
             try:
-                idx = torch.where((loss2 >= 1.4) & (loss2 <= 1.8))[0][0]
-                coord_alignment[-1, :, :] = torch.matmul(R_[idx], (coord_alignment[-1, :,:] - coord_alignment[-1, 0,:]).T).T + coord_alignment[-1, 0,:]
-                #coord_alignment[-1, 8, :] = new_o3[idx]
+                O3PO5_space = torch.zeros(len(error_o5), 5, 3)
+                O3PO5_space[:,1,0] = torch.linalg.norm(distance_v[error_o5,:], dim=1)
+                O3PO5_space[:,2,0] = O3PO5_space[:,1,0] / 2
+                O3PO5_space[:,2,1] = torch.sqrt(2.62**2 - O3PO5_space[:,2,0]**2)
+                #
+                H_, S_ = compute_H_S2(O3PO5_space[:,1,0]/2)
+                O3PO5_space[:,3,1] = S_
+                O3PO5_space[:,4,1] = S_
+                #
+                O3PO5_space[:,3,0] = O3PO5_space[:,2,0] - 1.25
+                O3PO5_space[:,4,0] = O3PO5_space[:,2,0] + 1.25
+                #
+                O3PO5_space[:,3,2] = H_
+                O3PO5_space[:,4,2] = H_
+                #
+                pesudo_tensor_o3o5 = torch.cat((coord_alignment[:-1,5,:].unsqueeze(1), coord_alignment[1:,2,:].unsqueeze(1), coord_alignment[1:,0,:].unsqueeze(1)), dim=1)
+                rotation_o3o5, translation_o3o5 = kabsch_batch(O3PO5_space[:,:3,:], pesudo_tensor_o3o5[error_o5, :, :])
+                new_o3o5 =  (rotation_o3o5 @ O3PO5_space[:,-2:,:].permute(0, 2, 1)).permute(0, 2, 1) + translation_o3o5.unsqueeze(1)
+                #
+                coord_alignment[error_o5, 8, :] = new_o3o5[:,0,:]
+                coord_alignment[error_o5 + 1, 1, :] = new_o3o5[:,1,:]
             except:
-                idx = torch.argmin(loss1)
-                coord_alignment[-1, :, :] = torch.matmul(R_[idx], (coord_alignment[-1, :,:] - coord_alignment[-1, 0,:]).T).T + coord_alignment[-1, 0,:]
-                #coord_alignment[-1, 8, :] = new_o3[idx]
-                print(traceback.format_exc())
                 pass
 
-            #
-            # optimize O3'-P
-            new_o3 = move_points_batch(coord_alignment[1:,0,:], coord_alignment[:-1,5,:], coord_alignment[:-1,8,:])
-            coord_alignment[:-1,8,:] = new_o3
-            #print(torch.linalg.norm(coord_alignment[:-1,5,:] - coord_alignment[:-1,8,:], dim=1,keepdim=True))
-            #print(torch.linalg.norm(coord_alignment[1:,0,:] - coord_alignment[:-1,8,:], dim=1,keepdim=True))
-    else:
-        bb_index = get_first_three_indices_flat_list(cg_model['resids']) # need remove
-        resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
-        coord_alignment = coords_batch
-    #
-    coord_alignment_ = torch.cat([coord_alignment, sidechain_coord_alignment], dim = 1)
+        # check clash (loop)
+        loop_conf = torch.where((calculate_torsion_angle(coord_alignment[:-1,4,:], coord_alignment[:-1,5,:],coord_alignment[1:,0,:], coord_alignment[1:,2,:])> 100))[0]
+        if len(loop_conf) != 0:
+            #coord_alignment[loop_conf, 8, :] = rotate_point_axis(coord_alignment[loop_conf,5,:], coord_alignment[loop_conf+1,0,:], coord_alignment[loop_conf,8,:], 45)
+            coord_alignment[loop_conf+1, 1, :] = rotate_point_axis(coord_alignment[loop_conf+1,0,:], coord_alignment[loop_conf+1,2,:], coord_alignment[loop_conf+1,1,:], 90)
+
+
+    # concat backbone and sidechain
+    coord_alignment_ = torch.cat([coord_alignment, sidechain_coord_alignment[:,:-1,:]], dim = 1)
     #
     new_coords = coord_alignment_.reshape(-1, 3)
     mask = (abs(new_coords) < 1e8).any(dim=1)
@@ -2081,9 +2049,21 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
                 "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
                             'N9', 'C4', 'C2', 'N3', 'C6', 'N6', 'N1', 'C8', 'N7', 'C5']
             },
+            "DA": {
+                "resids": np.array([1] *19),
+                "resname": ["DA"] * 19,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N9', 'C4', 'C2', 'N3', 'C6', 'N6', 'N1', 'C8', 'N7', 'C5']
+            },
             "C": {
                 "resids": np.array([1] *17),
                 "resname": ["C"] * 17,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'N4']
+            },
+            "DC": {
+                "resids": np.array([1] *17),
+                "resname": ["DC"] * 17,
                 "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
                             'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'N4']
             },
@@ -2093,12 +2073,25 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
                 "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
                             'N9', 'C4', 'C2', 'N3', 'N2', 'C6', 'O6', 'N1', 'C8', 'N7', 'C5']
             },
+            "DG": {
+                "resids": np.array([1] *20),
+                "resname": ["DG"] * 20,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N9', 'C4', 'C2', 'N3', 'N2', 'C6', 'O6', 'N1', 'C8', 'N7', 'C5']
+            },
             "U": {
                 "resids": np.array([1] *17),
                 "resname": ["U"] * 17,
                 "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
                             'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'O4']
+            },
+            "DT": {
+                "resids": np.array([1] *18),
+                "resname": ["DT"] * 18,
+                "atom_list": ["P", "O5\'", "C5\'", "O4\'", "C4\'", "C3\'", "C2\'", "C1\'", "O3\'",
+                            'N1', 'C6', 'C2', 'O2', 'N3', 'C4', 'O4', 'C5', 'C5M']
             }
+
         }
         resname_key_list = []
         types_list = []
@@ -2107,6 +2100,7 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
             resname_key_list += total_key_index[resname_key[i]]["resname"]
             types_list += total_key_index[resname_key[i]]["atom_list"]
             resids_list += list(total_key_index[resname_key[i]]["resids"]*(i+1))
+
         #
         print(f"output file with: {output}")
         #file_name = (output.split("/")[-1]).split(".")[0]
@@ -2128,18 +2122,31 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
                     )
                     f.write(line + "\n")
         #
-        gen = PsfGen()  # Suppress output since there's too much
-        gen.read_topology("ribocg2all/top_all36_na.rtf")
 
-        # Set up an alias for histidine protonation states
+        gen = PsfGen(output="/dev/null")  # Suppress output since there's too much
+        gen.read_topology("top_all36_na.rtf")
+
+        # Set up name
         gen.alias_residue(top_resname="ADE", pdb_resname="A")
         gen.alias_residue(top_resname="GUA", pdb_resname="G")
         gen.alias_residue(top_resname="CYT", pdb_resname="C")
         gen.alias_residue(top_resname="URA", pdb_resname="U")
+        gen.alias_residue(top_resname="ADE", pdb_resname="DA")
+        gen.alias_residue(top_resname="GUA", pdb_resname="DG")
+        gen.alias_residue(top_resname="CYT", pdb_resname="DC")
+        gen.alias_residue(top_resname="THY", pdb_resname="DT")
 
         # Read protein
-        gen.add_segment(segid="RNA", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")
-        gen.read_coords(segid="RNA", filename=file_name+".pdb")
+        if "DT" in resname_key_list:
+            gen.add_segment(segid="A", pdbfile=file_name+".pdb")
+            uniq_resid = list(set(resids_list))
+            for i in uniq_resid:
+                target = [("A",str(i))]
+                gen.patch(patchname='DEO5', targets = target) 
+        else:
+            gen.add_segment(segid="A", pdbfile=file_name+".pdb")
+            #gen.add_segment(segid="A", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")
+        gen.read_coords(segid="A", filename=file_name+".pdb")
 
         # Regenerate
         gen.regenerate_angles()
@@ -2149,49 +2156,337 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
         # Write
         gen.write_psf(filename=file_name+".psf")
         gen.write_pdb(filename=file_name+".pdb")
+        time.sleep(0.5)
     #
-    return new_coords
+    return coord_alignment_
 
 
-def move_points_batch(A, B, C, target_dist=1.61, ratio=0.54):
-    """
-    A, B, C: (L, 3)
-    修正：確保 AC' 的長度精確等於 target_dist
-    """
-    # 1. 計算向量 AB 與其長度
-    v = B - A
-    v_norm = torch.norm(v, dim=1, keepdim=True)
-    u = v / (v_norm + 1e-8) # 單位向量
+# rebuild model from martini to AA (just based on martini model)
+def rebuild2aa_test(coords_batch, cg_model, output = ""):
+    bb_index = get_first_three_indices_flat_list(cg_model['resids']) # need remove
+    resname_key = [cg_model['resname'][i] for i in bb_index[::3]]
+    #resids_key = [cg_model['resids'][i] for i in bb_index[::3]]
+    bb_coord = [torch.from_numpy(cg_model['coords'][i]) for i in bb_index]
+    bb_coord_sidechain = [torch.from_numpy(cg_model['coords'][i+3]) for i in bb_index]
+    bb_coord_tensor = torch.stack(bb_coord).reshape(-1, 3, 3)
+
+    # move to predict position
+    coords_batch[:,[0,1,2,3,10],:] += bb_coord_tensor[:,0,:].unsqueeze(1)
+    coords_batch[:,[4,5,6],:] += bb_coord_tensor[:,1,:].unsqueeze(1)
+    coords_batch[:,[7, 8, 9],:] += bb_coord_tensor[:,2,:].unsqueeze(1)
+     
+    # correct P-group
+    #coords_batch[:,[0,1,2,3,10],:] += (bb_coord_tensor[:,0,:].unsqueeze(1) - torch.mean(coords_batch[:,[0,1,2,3,10],:], dim=1).unsqueeze(1))
+
+    # check terminal 
+    residue_distance = torch.linalg.norm(coords_batch[1:,5,:] - coords_batch[:-1,5,:], dim=1)
+    internal_terminal = torch.where(residue_distance >= 10)[0]
+
+    # correct indicate
+    coords_batch[:-1,10,:] = coords_batch[1:,10,:]
+
+    # internal terminal
+    if len(internal_terminal) != 0:
+        coords_batch[internal_terminal,10,:] = calculate_next_atom_coords_batch_torch(
+        coords_batch[internal_terminal,4,:],
+        coords_batch[internal_terminal,5,:],
+        coords_batch[internal_terminal,7,:], 
+        torch.tensor([[1.4212]]).repeat(len(internal_terminal),1), 
+        torch.tensor([[115.12]]).repeat(len(internal_terminal),1), 
+        torch.tensor([[140.00+90]]).repeat(len(internal_terminal),1)).squeeze(1)
+
+    # global terminal
+    '''
+    coords_batch[-1,10,:]= calculate_next_atom_coords_batch_torch(
+                coords_batch[-1,4,:],
+                coords_batch[-1,5,:],
+                coords_batch[-1,7,:], torch.tensor([[1.4212]]), torch.tensor([[115.12]]), torch.tensor([[140.00+90]]))
+    '''
+    #
+    # add sidechain (with template)
+    sidechain_dict = {
+        "A":torch.tensor([[0.158,  0.029,  1.803],  # 'N9' 
+                        [0.056,  -0.32,  3.126], # 'C4'
+                        [-0.617, -1.206, 5.136], # 'C2'
+                        [-0.792, -1.051, 3.841], # 'N3'
+                        [1.29,   0.091,  5.156], # 'C6'
+                        [2.344,  0.664,  5.846], # 'N6'
+                        [0.391,  -0.656, 5.787 ], # 'N1'
+                        [1.265,  0.813,  1.672], # 'C8'
+                        [1.843,  0.963,  2.828], # 'N7'
+                        [1.143,  0.292,  3.773], # 'C5'
+                        [10e100,10e100,10e100], # mask
+                        [-0.755, -0.367, 0.729] # 'C1''
+                        ]),
+        "DA":torch.tensor([[0.158,  0.029,  1.803],  # 'N9' 
+                        [0.056,  -0.32,  3.126], # 'C4'
+                        [-0.617, -1.206, 5.136], # 'C2'
+                        [-0.792, -1.051, 3.841], # 'N3'
+                        [1.29,   0.091,  5.156], # 'C6'
+                        [2.344,  0.664,  5.846], # 'N6'
+                        [0.391,  -0.656, 5.787 ], # 'N1'
+                        [1.265,  0.813,  1.672], # 'C8'
+                        [1.843,  0.963,  2.828], # 'N7'
+                        [1.143,  0.292,  3.773], # 'C5'
+                        [10e100,10e100,10e100], # mask
+                        [-0.755, -0.367, 0.729] # 'C1''
+                        ]),
+        "C":torch.tensor([[-0.036, -0.47,  2.453 ], # 'N1' 
+                        [0.087,  -1.399, 3.442], # 'C6'
+                        [1.467,  0.945,  3.535], # 'N3'
+                        [0.652,  0.683,  2.514], # 'C2'
+                        [0.529,  1.504,  1.62], # 'O2'
+                        [0.916,  -1.151, 4.483], # 'C5'
+                        [1.62,   0.07,   4.52], # 'C4'
+                        [2.464,  0.35,   5.569 ], # 'N4'
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [-0.924, -0.729, 1.317 ] # 'C1''
+                        ]),
+        "DC":torch.tensor([[-0.036, -0.47,  2.453 ], # 'N1' 
+                        [0.087,  -1.399, 3.442], # 'C6'
+                        [1.467,  0.945,  3.535], # 'N3'
+                        [0.652,  0.683,  2.514], # 'C2'
+                        [0.529,  1.504,  1.62], # 'O2'
+                        [0.916,  -1.151, 4.483], # 'C5'
+                        [1.62,   0.07,   4.52], # 'C4'
+                        [2.464,  0.35,   5.569 ], # 'N4'
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [-0.924, -0.729, 1.317 ] # 'C1''
+                        ]),
+        "G":torch.tensor([[-0.297, 0.162,  -1.534], # 'N9'
+                            [-0.226, -0.134, -2.868], # 'C4'
+                            [0.459,  -0.934, -4.923], # 'C2'
+                            [0.649,  -0.8,   -3.63], # 'N3'
+                            [1.384,  -1.626, -5.664], # 'N2'
+                            [-1.556, 0.279,  -4.846], # 'C6'
+                            [-2.534, 0.755,  -5.397], # 'O6'
+                            [-0.626, -0.401, -5.551], # 'N1'
+                            [-1.44,  0.88,   -1.334], # 'C8'
+                            [-2.066, 1.037,  -2.464], # 'N7'
+                            [-1.364, 0.431,  -3.453], # 'C5'
+                            [0.675,  -0.22,  -0.507] # 'C1''
+                            ]), 
+        "DG":torch.tensor([[-0.297, 0.162,  -1.534], # 'N9'
+                            [-0.226, -0.134, -2.868], # 'C4'
+                            [0.459,  -0.934, -4.923], # 'C2'
+                            [0.649,  -0.8,   -3.63], # 'N3'
+                            [1.384,  -1.626, -5.664], # 'N2'
+                            [-1.556, 0.279,  -4.846], # 'C6'
+                            [-2.534, 0.755,  -5.397], # 'O6'
+                            [-0.626, -0.401, -5.551], # 'N1'
+                            [-1.44,  0.88,   -1.334], # 'C8'
+                            [-2.066, 1.037,  -2.464], # 'N7'
+                            [-1.364, 0.431,  -3.453], # 'C5'
+                            [0.675,  -0.22,  -0.507] # 'C1''
+                            ]),
+        "U":torch.tensor([[0.028,  0.464,  2.451], # 'N1' 
+                        [-0.07,  1.384,  3.459], # 'C6'
+                        [-1.515, -0.936, 3.517], # 'N3'
+                        [-0.69,  -0.671, 2.486], # 'C2'
+                        [-0.587, -1.474, 1.58], # 'O2'
+                        [-0.894, 1.146,  4.502], # 'C5'
+                        [-1.641, -0.055, 4.53 ], # 'C4'
+                        [-2.391, -0.292, 5.46], # 'O4'
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [10e100,10e100,10e100], # mask
+                        [0.922,  0.723,  1.319] # 'C1''
+                        ]), 
+        "DT":torch.tensor([[1.164,  -2.047, 0.989], # 'N1' 
+                            [-0.013, -2.784, 0.958], # 'C6'
+                            [2.333,  -2.544, 0.374], # 'C2'
+                            [3.41,   -1.945, 0.363], # 'O2'
+                            [2.194,  -3.793, -0.24], # 'N3'
+                            [1.047,  -4.57,  -0.3], # 'C4'
+                            [0.995,  -5.663, -0.857], # 'O4'
+                            [-0.143, -3.98,  0.369], # 'C5'
+                            [-1.42,  -4.757, 0.347], # 'C5M / C7'
+                            [10e100,10e100,10e100], # mask
+                            [10e100,10e100,10e100], # mask
+                            [1.157,  -0.778, 1.657], # 'C1''
+                            ])
+    }
+    #
+    sidechain_align_dict = {
+        "A": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
+        "DA": torch.stack([torch.mean(sidechain_dict["A"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[2,3],:],dim = 0),
+                        torch.mean(sidechain_dict["A"][[4,5,6],:],dim = 0),]),
+        "C": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
+        "DC": torch.stack([torch.mean(sidechain_dict["C"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["C"][[5,6,7],:],dim = 0),]),
+        "G": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
+        "DG": torch.stack([torch.mean(sidechain_dict["G"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["G"][[5,6,7],:],dim = 0),]),
+        "U": torch.stack([torch.mean(sidechain_dict["U"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["U"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["U"][[5,6,7],:],dim = 0),]),
+        "DT": torch.stack([torch.mean(sidechain_dict["DT"][[0,1],:],dim = 0),
+                        torch.mean(sidechain_dict["DT"][[2,3,4],:],dim = 0),
+                        torch.mean(sidechain_dict["DT"][[5,6,7,8],:],dim = 0),])
+    }
+    #
+    sidechain_align_tensor = torch.stack([sidechain_align_dict[x] for x in resname_key])
+    sidechain_tensor = torch.stack([sidechain_dict[x] for x in resname_key])
+    cg_align_tensor = torch.stack(bb_coord_sidechain).reshape(-1,3,3)
+    #
+    rotation_init, translation_init  = kabsch_batch(sidechain_align_tensor, cg_align_tensor) # -> (l, 3, 3)
+    sidechain_coord_alignment =  (rotation_init @ sidechain_tensor.permute(0, 2, 1)).permute(0, 2, 1) + translation_init.unsqueeze(1)
     
-    # 2. 根據比例計算基準點 M
-    M = (1.0 - ratio) * A + ratio * B
+    # C1' align
+    #bb_coord_tensor[:,0,:] = sidechain_coord_alignment[:,-1,:]
+
+    # cancat bb and sc
+    coord_alignment_ = torch.cat([coords_batch, sidechain_coord_alignment[:,:-1,:]], dim = 1)
+    #
+    new_coords = coord_alignment_.reshape(-1, 3)
+    mask = (abs(new_coords) < 1e8).any(dim=1)
+    new_coords = new_coords[mask]
+    #
+    # writefile
+    if output!="":
+        # build info list
+        total_key_index = {
+            "A": {
+                "resids": np.array([1] *21),
+                "resname": ["A"] * 21,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N9', 'C4', 'C2', 'N3', 'C6', 'N6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "DA": {
+                "resids": np.array([1] *21),
+                "resname": ["DA"] * 21,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N9', 'C4', 'C2', 'N3', 'C6', 'N6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "C": {
+                "resids": np.array([1] *19),
+                "resname": ["C"] * 19,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'N4']
+            },
+            "DC": {
+                "resids": np.array([1] *19),
+                "resname": ["DC"] * 19,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'N4']
+            },
+            "G": {
+                "resids": np.array([1] *22),
+                "resname": ["G"] * 22,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N9', 'C4', 'C2', 'N3', 'N2', 'C6', 'O6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "DG": {
+                "resids": np.array([1] *22),
+                "resname": ["DG"] * 22,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N9', 'C4', 'C2', 'N3', 'N2', 'C6', 'O6', 'N1', 'C8', 'N7', 'C5']
+            },
+            "U": {
+                "resids": np.array([1] *19),
+                "resname": ["U"] * 19,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N1', 'C6', 'N3', 'C2', 'O2', 'C5', 'C4', 'O4']
+            },
+            "DT": {
+                "resids": np.array([1] *20),
+                "resname": ["DT"] * 20,
+                "atom_list": ["P", "O1P", "O2P", "O5\'", "C5\'", "C4\'", "O4\'", "C3\'", "C2\'", "C1\'", "O3\'", 
+                            'N1', 'C6', 'C2', 'O2', 'N3', 'C4', 'O4', 'C5', 'C5M']
+            }
+
+        }
+        resname_key_list = []
+        types_list = []
+        resids_list = []
+        for i in range(len(resname_key)):
+            resname_key_list += total_key_index[resname_key[i]]["resname"]
+            types_list += total_key_index[resname_key[i]]["atom_list"]
+            resids_list += list(total_key_index[resname_key[i]]["resids"]*(i+1))
+
+        #
+        print(f"output file with: {output}")
+        #file_name = (output.split("/")[-1]).split(".")[0]
+        file_name = output.split(".pdb")[0]
+        with open(file_name+".pdb", "w") as f:
+                for i in range(len(new_coords)):
+                    line = "ATOM  {serial:5d} {name:^4s} {resName:>3s} {chainID:1s}{resSeq:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{occupancy:6.2f}{bFactor:6.2f}           {element:>2s}".format(
+                        serial=i+1,
+                        name=types_list[i],
+                        resName=resname_key_list[i],
+                        chainID="A",
+                        resSeq=resids_list[i],
+                        x=new_coords[i][0],
+                        y=new_coords[i][1],
+                        z=new_coords[i][2],
+                        occupancy=1.00,
+                        bFactor=0.00,
+                        element="A"
+                    )
+                    f.write(line + "\n")
+        #
+
+        gen = PsfGen(output="/dev/null")  # Suppress output since there's too much
+        gen.read_topology("top_all36_na.rtf")
+
+        # Set up name
+        gen.alias_residue(top_resname="ADE", pdb_resname="A")
+        gen.alias_residue(top_resname="GUA", pdb_resname="G")
+        gen.alias_residue(top_resname="CYT", pdb_resname="C")
+        gen.alias_residue(top_resname="URA", pdb_resname="U")
+        gen.alias_residue(top_resname="ADE", pdb_resname="DA")
+        gen.alias_residue(top_resname="GUA", pdb_resname="DG")
+        gen.alias_residue(top_resname="CYT", pdb_resname="DC")
+        gen.alias_residue(top_resname="THY", pdb_resname="DT")
+
+        # Read protein
+        if "DT" in resname_key_list:
+            gen.add_segment(segid="A", pdbfile=file_name+".pdb")
+            uniq_resid = list(set(resids_list))
+            for i in uniq_resid:
+                target = [("A",str(i))]
+                gen.patch(patchname='DEO5', targets = target) 
+        else:
+            gen.add_segment(segid="A", pdbfile=file_name+".pdb")
+            #gen.add_segment(segid="A", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")
+        gen.read_coords(segid="A", filename=file_name+".pdb")
+
+        # Regenerate
+        gen.regenerate_angles()
+        gen.regenerate_dihedrals()
+        gen.guess_coords()
+
+        # Write
+        gen.write_psf(filename=file_name+".psf")
+        gen.write_pdb(filename=file_name+".pdb")
+        time.sleep(0.5)
+    #
+
+
+if __name__=="__main__":
+    from dataloader import (
+    NucleotideDatasetPredictionCG_file,
+    )
+
+    j = NucleotideDatasetPredictionCG_file("./RNA_cg/test_martini/1A1T_B.pdb")
+    data = j.__getitem__(0)
+    batch_graph_valid = data['graph']
+    cg_model = data['cg_data']
+
     
-    # 3. 計算垂直方向 w_dir
-    # 我們需要知道 C 相對於 AB 直線的方向
-    AC = C - A
-    proj_dist = torch.sum(AC * u, dim=1, keepdim=True)
-    P = A + proj_dist * u
-    w_vec = C - P 
-    w_norm = torch.norm(w_vec, dim=1, keepdim=True)
-    w_dir = w_vec / (w_norm + 1e-8)
+    #rebuild2aa_rule(cg_model)
+
     
-    # 4. 【關鍵修正】計算從 A 到 M 的實際距離
-    # 如果 M 在 0.58 處，dist_AM = v_norm * 0.58
-    dist_AM = v_norm * ratio
-    
-    # 5. 根據畢氏定理計算目標高度 h
-    # h^2 + dist_AM^2 = target_dist^2
-    h_sq = (target_dist ** 2) - (dist_AM ** 2)
-    
-    # 6. 判斷與合成
-    mask = h_sq > 0
-    
-    # 如果條件允許，計算能讓 AC' = target_dist 的高度
-    w_target = torch.sqrt(torch.clamp(h_sq, min=0.0)) * w_dir
-    
-    # 如果 h_sq <= 0 (代表 A 到 M 的距離已經超過 target_dist)，則保留原垂直位移
-    final_w = torch.where(mask, w_target, w_vec)
-    
-    C_prime = M + final_w
-    
-    return C_prime

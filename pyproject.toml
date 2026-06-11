@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=42", "wheel", "tomli>=1.2; python_version<'3.11'"]
+build-backend = "setuptools.build_meta"
+
+# ---------------------------------------------------------------------------
+# ribocg2all project settings
+# ---------------------------------------------------------------------------
+[tool.ribocg2all]
+# Set dgl_cuda to install the CUDA-enabled DGL during `pip install -e .`
+# Options: "cu118" | "cu121" | "cu124" | "" (empty = CPU-only, default)
+dgl_cuda = ""
+
+[project]
+name = "ribocg2all"
+version = "0.1.0"
+description = "Coarse-grained to all-atom backmapping for nucleic acids (RNA/DNA) and proteins"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.0",
+    "MDAnalysis>=2.0",
+    "numpy>=1.23,<2.0",
+    "scipy>=1.9",
+    "biopython>=1.79",
+    "tqdm>=4.60",
+    "dgl>=1.0",  # CPU-only by default; set dgl_cuda in [tool.ribocg2all] for CUDA
+    "mdtraj>=1.9.7",
+    "pandas>=1.3",
+    "ml-collections>=0.1.0",
+    "gdown>=4.6.0",
+    "mrcfile>=1.4.0",
+    "e3nn>0.3.3",
+    "openmm>=8.0",   # arm64 macOS: conda install -c conda-forge openmm pdbfixer
+    "pdbfixer>=1.9", # arm64 macOS: conda install -c conda-forge openmm pdbfixer
+    "se3-transformer @ git+https://github.com/huhlim/SE3Transformer.git",
+]
+
+[project.scripts]
+ribocg2all = "ribocg2all.backmapping:main"
+minimize-charmm = "ribocg2all.minimize:main"
+
+
+[tool.setuptools.packages.find]
+where = ["."]
+exclude = ["psfgen_src*"]
+
+[tool.setuptools.package-data]
+ribocg2all = ["*.rtf", "*.prm"]

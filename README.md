@@ -14,7 +14,6 @@ Pull this repository
 ```bash
 git clone https://github.com/feiglab/ribocg2all.git
 ```
-* Notice: this repository only work on **x86 chip**. (psfgen only support x86)
 1. If you just want to run the script, please install require package.
 ```bash
 # enter ribocg2all
@@ -25,47 +24,58 @@ conda create --name ribocg2all python=3.10
 conda activate ribocg2all
 
 # install requirements
-pip install -r requirements.txt
-
-# install dgl and psfgen
-conda install -c dglteam/label/th21_cu121 dgl
-conda install conda-forge::psfgen
+pip install -e .
 ```
 2. Run inference with CLI
-* input representation: "com", "p", "o3p", "c4p", "c3p", "pc4pn", "martini".
+* input representation: "com", "p", "c4p", "c3p", "pc4pn", "martini".
 ```bash
 # Inference
-python backmapping.py --input "pdb file" or "folder path/" --output_path "output path/" --mode "input representation"
+ribocg2all --input "..." --output "..." --mode_na "..." --mode_prot "..." --weights "..." --minimize
+```
+```bash
+ --input INPUT         Input CG PDB file or directory
+  --output_path OUTPUT_PATH
+                        Output directory path
+  --mode_na MODE_NA     CG style for nucleic acids (default: com). Choices: martini, com, c4p, pc4pn, p, c3p
+  --mode_prot MODE_PROT
+                        Coarse-grained representation to use (optional, default=ResidueBasedModel). CalphaBasedModel: CA-trace (atom
+                        names should be 'CA'). ResidueBasedModel: Residue center-of-mass (atom names should be 'CA'). SidechainModel:
+                        Sidechain center-of-mass (atom names should be 'SC'). CalphaCMModel: CA-trace + Residue center-of-mass (atom
+                        names should be 'CA' and 'CM'). CalphaSCModel: CA-trace + Sidechain center-of-mass (atom names should be 'CA'
+                        and 'SC'). BackboneModel: Model only with backbone atoms (N, CA, C). MainchainModel: Model only with mainchain
+                        atoms (N, CA, C, O). Martini: Martini model. Martini3: Martini3 model. PRIMO: PRIMO model. Short aliases such
+                        as CA, RES, BB, MC are also accepted.
+  --weights WEIGHTS     Weights directory (default: ~/.ribocg2all/weights or $RIBOCG2ALL_WEIGHTS)
+  --mode_disorder       Disorder mode for nucleic acids (default: False). When enabled, each chain is processed independently instead
+                        of being concatenated into a single sequence. Same-length chains are batched in one forward pass; chains of
+                        different lengths are processed one at a time.
+  --minimize            Run CHARMM energy minimisation after backmapping (default: disabled). Steps: 500 (disorder) / 100 (other).
 ```
 3. Run inference with python package
  ```python
-from backmapping import run_backmapping
+from ribocg2all import run_backmapping
 
 run_backmapping(
-        {
-            "input": "pdb file" or "folder path/",
-            "output": "output path/",
-            "mode": "input representation",
-            "min": False or True
-            "device": "cpu" or "cuda"
-        }
-    )
+    input="input.pdb",         # input path
+    output="output/",          # output path
+    mode_na="com",             # NA mode：martini, com, c4p, pc4pn, p, c3p
+    mode_prot="ResidueBasedModel",  # prot mode: based on CG2All
+    weights=None,              # weight path（預設 ~/.ribocg2all/weights）
+    mode_disorder=False,       # disorder mode
+    minimize=False,            # CHARMM energy minimisation
+)
 ```
 4. You also can run cookbook.ipynb.
 
 ## CG representation available
 | CG representation | CG style | status |
 | --- | --- | --- |
-| O3' | one-bead | ✅ |
-| C4' | one-bead | ✅ |
 | YUP (P) | one-bead | ✅ |
+| C4' | one-bead | ✅ |
 | NAST (C3') | one-bead | ✅ |
 | Heavy atoms (COM) | one-bead | ✅ |
 | Vfold (P-C4'-N) | three-beads | ✅ |
 | Martini | mutliple-beads | ✅ |
-
-## update
-* 20251219 - ribocg2all (RNA only)
 
 ## Citing
 ```json

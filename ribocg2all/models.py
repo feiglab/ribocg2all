@@ -1,72 +1,69 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn import Linear
-from torch.nn import TransformerEncoder, TransformerEncoderLayer
 import random
 import numpy as np
-import dgl
 import math
+import warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
 
-# structure_predictor (transformers-based)
-class structure_predictor(nn.Module):
-    def __init__(self, input_dim, n_atoms, nhead = 8, nhid = 128, nlayers = 5, dropout=0.2):
+
+class AdaLNZeroBlock(nn.Module):
+    def __init__(self, d_model, t_dim, nhead=4):
         super().__init__()
-        self.n_atoms = n_atoms
-        output_dim = n_atoms * 3
-        #self.encoder = nn.Linear(input_dim, nhid)
-        self.encoder =  nn.Sequential(
-            nn.Linear(input_dim, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            #nn.Linear(nhid, nhid),
-            #nn.ELU(),
-            #nn.LayerNorm(nhid),
-            #nn.Linear(nhid, nhid),
-            #nn.ELU()
+        self.mlp_t = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(t_dim, d_model, bias=False)
         )
-        
-        # Transformer 編碼器層
-        encoder_layers = TransformerEncoderLayer(d_model=nhid, nhead=nhead, dim_feedforward=nhid, dropout=dropout, batch_first=True)
-        self.transformer_encoder = TransformerEncoder(encoder_layers, nlayers)
-        
-        # 輸出層，將 Transformer 的輸出映射到最終的座標維度
-        #self.decoder = nn.Linear(nhid, output_dim)
-        self.decoder =  nn.Sequential(
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            #nn.Linear(nhid, nhid),
-            #nn.ELU(),
-            #nn.LayerNorm(nhid),
-            nn.Linear(nhid, output_dim),
+        self.concat = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(d_model, 6 * d_model, bias=False)
         )
-        
-    def forward(self, src):
-        # src 的形狀: (batch_size, input_dim)
-        
-        # 映射到 Transformer 隱藏維度
-        src_mapped = self.encoder(src) # 現在形狀為 (batch_size, nhid)
-        
-        # 將其轉換為 (batch_size, sequence_length=1, feature_dim=nhid)
-        src_mapped = src_mapped.unsqueeze(1)
-        
-        # 直接傳入 Transformer 編碼器，因為現在維度順序是正確的
-        output = self.transformer_encoder(src_mapped)
-        
-        # 將 Transformer 的輸出形狀 (batch_size, 1, nhid) 轉換回 (batch_size, nhid)
-        output = output.squeeze(1)
-        
-        # 傳入解碼器
-        final_output = self.decoder(output)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
+        self.ff = nn.Sequential(
+            nn.Linear(d_model, 4 * d_model),
+            nn.SiLU(),
+            nn.Linear(4 * d_model, d_model)
+        )
 
-        return final_output.view(src.size()[0], self.n_atoms, 3)
+    def forward(self, x, t, cond, dccm=None):
+        t_proj = self.mlp_t(t.squeeze(1))
+        params = self.concat(cond + t_proj)
+        gamma1, beta1, alpha1, gamma2, beta2, alpha2 = params.chunk(6, dim=-1)
 
-# embedding block (torsion predictor)
+        x1 = x
+        h = self.norm1(x)
+        h = gamma1 * h + beta1
+        attn_out, _ = self.attn(h, h, h, attn_mask=dccm)
+        x = x1 + alpha1 * attn_out
+
+        x2 = x
+        h = self.norm2(x)
+        h = gamma2 * h + beta2
+        ff_out = self.ff(h)
+        x = x2 + alpha2 * ff_out
+        return x
+
+
+class TimeEmbedding(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, t):
+        half_dim = self.dim // 2
+        emb = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
+        emb = t[:, None] * emb[None, :]
+        emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
+        return emb
+
+
 class EmbeddingModule(nn.Module):
-    def __init__(self, num_embeddings, embedding_dim, mode = "embed"):
+    def __init__(self, num_embeddings, embedding_dim, mode="embed"):
         super().__init__()
-        #
         if mode == "embed":
             self.use_embedding = True
             self.layer = nn.Embedding(num_embeddings, embedding_dim)
@@ -77,487 +74,165 @@ class EmbeddingModule(nn.Module):
     def forward(self, text):
         if self.use_embedding:
             return self.layer(text)
+        return self.one_hot_encoding[text]
+
+
+class CosineCutoff(nn.Module):
+    def __init__(self, cutoff_lower=0.0, cutoff_upper=5.0):
+        super().__init__()
+        self.cutoff_lower = cutoff_lower
+        self.cutoff_upper = cutoff_upper
+
+    def forward(self, distances):
+        if self.cutoff_lower > 0:
+            cutoffs = 0.5 * (
+                torch.cos(
+                    torch.pi * (2 * (distances - self.cutoff_lower) / (self.cutoff_upper - self.cutoff_lower) + 1.0)
+                )
+                + 1.0
+            )
+            cutoffs = cutoffs * (distances < self.cutoff_upper).float()
+            cutoffs = cutoffs * (distances > self.cutoff_lower).float()
+            return cutoffs
+        cutoffs = 0.5 * (torch.cos(distances * torch.pi / self.cutoff_upper) + 1.0)
+        cutoffs = cutoffs * (distances < self.cutoff_upper).float()
+        return cutoffs
+
+
+class ExpNormalSmearing(nn.Module):
+    def __init__(self, cutoff_lower=0.0, cutoff_upper=20.0, num_rbf=32, trainable=False):
+        super().__init__()
+        self.cutoff_lower = cutoff_lower
+        self.cutoff_upper = cutoff_upper
+        self.num_rbf = num_rbf
+        self.trainable = trainable
+        self.cutoff_fn = CosineCutoff(0, cutoff_upper)
+        self.alpha = 5.0 / (cutoff_upper - cutoff_lower)
+        means, betas = self._initial_params()
+        if trainable:
+            self.register_parameter("means", nn.Parameter(means))
+            self.register_parameter("betas", nn.Parameter(betas))
         else:
-            return self.one_hot_encoding[text]
+            self.register_buffer("means", means)
+            self.register_buffer("betas", betas)
 
-# transformer-embedding
-class transformer_layer(nn.Module):
-    def __init__(self, input_dim1, input_dim2, n_atoms, nhead = 8, nhid = 64, nlayers = 5, dropout=0.2):
+    def _initial_params(self):
+        start_value = torch.exp(torch.scalar_tensor(-self.cutoff_upper + self.cutoff_lower))
+        means = torch.linspace(start_value, 1, self.num_rbf)
+        betas = torch.tensor([(2 / self.num_rbf * (1 - start_value)) ** -2] * self.num_rbf)
+        return means, betas
+
+    def reset_parameters(self):
+        means, betas = self._initial_params()
+        self.means.data.copy_(means)
+        self.betas.data.copy_(betas)
+
+    def forward(self, dist):
+        dist = dist.unsqueeze(-1)
+        return self.cutoff_fn(dist) * torch.exp(
+            -self.betas * (torch.exp(self.alpha * (-dist + self.cutoff_lower)) - self.means) ** 2
+        )
+
+
+class DiT_FM(nn.Module):
+    def __init__(
+        self,
+        feats_dim: int = 39,
+        d_model: int = 768,
+        n_layers: int = 12,
+        nhead: int = 8,
+        t_dim: int = 32,
+        d_threshold: int = 20,
+        coord_dim: int = 24,
+        output_dim: int = 21,
+        mode: str = "cg2martini",
+    ):
         super().__init__()
-        self.n_atoms = n_atoms
-        self.nhead = nhead
-        output_dim = n_atoms * 3
-        #self.encoder = nn.Linear(input_dim, nhid)
-        self.encoder1 =  nn.Sequential(
-            nn.Linear(input_dim1, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),
-            nn.Linear(nhid, nhid),
-            #nn.ELU()
-        )
-        self.encoder2 =  nn.Sequential(
-            nn.Linear(input_dim2, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),
-            nn.Linear(nhid, nhid),
-            #nn.ELU()
-        )
-        
-        # Transformer 編碼器層
-        encoder_layers = TransformerEncoderLayer(d_model=2 * nhid, nhead=nhead, dim_feedforward=nhid, dropout=dropout, batch_first=True)
-        self.transformer_encoder = TransformerEncoder(encoder_layers, nlayers)
-        
-        # 輸出層，將 Transformer 的輸出映射到最終的座標維度
-        #self.decoder = nn.Linear(nhid, output_dim)
-        self.decoder =  nn.Sequential(
-            nn.Linear(2*nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),
-            nn.Linear(nhid, output_dim),
-            nn.ELU()
-        )
+        seed = 22
+        torch.manual_seed(seed)
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
 
-        # contact map projection
-        self.contact_map = nn.Linear(1,8)
-        
-    def forward(self, src1, src2, src_mask = None):
-        # src 的形狀: (batch_size, input_dim)
-        
-        # 映射到 Transformer 隱藏維度
-        src_mapped1 = self.encoder1(src1) # 現在形狀為 (batch_size, nhid)
-        src_mapped2 = self.encoder2(src2)
-        src_mapped = torch.cat([src_mapped1, src_mapped2], dim=1)
-        
-        # 將其轉換為 (batch_size, sequence_length=1, feature_dim=nhid)
-        #src_mapped = src_mapped.unsqueeze(1).permute(1, 0, 2)
-        src_mapped = src_mapped.unsqueeze(1)
+        self.mode = mode
+        self.coord_dim = coord_dim
 
-        # 直接傳入 Transformer 編碼器，因為現在維度順序是正確的
-        if src_mask != None:
-            src_mask = self.contact_map(src_mask.unsqueeze(2)).permute(2,1,0)
+        self.rbfs = ExpNormalSmearing(cutoff_upper=d_threshold)
+        self.rbfs_proj = nn.Linear(32, nhead, bias=False)
+        self.rbfs_norm = nn.LayerNorm(32)
 
-        output = self.transformer_encoder(src_mapped, mask = src_mask)
-        
-        # 將 Transformer 的輸出形狀 (batch_size, 1, nhid) 轉換回 (batch_size, nhid)
-        output = output.squeeze(1)
-
-        # 傳入解碼器
-        final_output = self.decoder(output)
-
-        return final_output.view(src1.size()[0], self.n_atoms, 3)
-
-# transformer-embedding
-class transformer_layer2(nn.Module):
-    def __init__(self, input_dim1, input_dim2, n_atoms, nhead = 8, nhid = 64, nlayers = 5, dropout=0.2):
-        super().__init__()
-        self.n_atoms = n_atoms
-        self.nhead = nhead
-        output_dim = n_atoms * 3
-        #self.encoder = nn.Linear(input_dim, nhid)
-        self.encoder1 =  nn.Sequential(
-            nn.Linear(input_dim1, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),
-            nn.Linear(nhid, nhid),
-            #nn.ELU()
-        )
-        self.encoder2 =  nn.Sequential(
-            nn.Linear(input_dim2, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),
-            nn.Linear(nhid, nhid),
-            #nn.ELU()
-        )
-        
-        # Transformer 編碼器層
-        encoder_layers = TransformerEncoderLayer(d_model=2 * nhid, nhead=nhead, dim_feedforward=nhid, dropout=dropout, batch_first=True)
-        self.transformer_encoder = TransformerEncoder(encoder_layers, nlayers)
-        
-        # 輸出層，將 Transformer 的輸出映射到最終的座標維度
-        #self.decoder = nn.Linear(nhid, output_dim)
-        self.decoder =  nn.Sequential(
-            nn.Linear(2*nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),  
-            nn.Linear(nhid, nhid),
-            nn.ELU(),
-            nn.LayerNorm(nhid),
-            nn.Linear(nhid, output_dim),
-            nn.ELU()
-        )
-
-        # contact map projection
-        self.contact_map = nn.Linear(1,8)
-        
-    def forward(self, src1, src2, src_mask = None):
-        # src 的形狀: (batch_size, input_dim)
-        
-        # 映射到 Transformer 隱藏維度
-        src_mapped1 = self.encoder1(src1) # 現在形狀為 (batch_size, nhid)
-        src_mapped2 = self.encoder2(src2)
-        src_mapped = torch.cat([src_mapped1, src_mapped2], dim=1)
-        
-        # 將其轉換為 (batch_size, sequence_length=1, feature_dim=nhid)
-        src_mapped = src_mapped.unsqueeze(1).permute(1, 0, 2)
-        #src_mapped = src_mapped.unsqueeze(1)
-
-        # 直接傳入 Transformer 編碼器，因為現在維度順序是正確的
-        if src_mask != None:
-            src_mask = self.contact_map(src_mask.unsqueeze(2)).permute(2,1,0)
-
-        output = self.transformer_encoder(src_mapped, mask = src_mask)
-        
-        # 將 Transformer 的輸出形狀 (batch_size, 1, nhid) 轉換回 (batch_size, nhid)
-        output = output.squeeze(0)
-
-        # 傳入解碼器
-        final_output = self.decoder(output)
-
-        return final_output.view(src1.size()[0], self.n_atoms, 3)
-
-# ===== sinusoidal time embedding =====
-class TimeEmbedding(nn.Module):
-    def __init__(self, dim):
-        super().__init__()
-        self.dim = dim
-
-    def forward(self, t):
-        """
-        t: (B,)  scalar timesteps
-        return: (B, dim)
-        """
-        half_dim = self.dim // 2
-        emb = math.log(10000) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=t.device) * -emb)
-        emb = t[:, None] * emb[None, :]
-        emb = torch.cat([torch.sin(emb), torch.cos(emb)], dim=-1)
-        return emb
-
-# ===== AdaLN-Zero Block =====
-class AdaLNZeroBlock(nn.Module):
-    def __init__(self, d_model, t_dim, nhead=4):
-        super().__init__()
-        self.mlp_t = nn.Sequential(
-            #nn.SiLU(),
-            nn.Linear(t_dim, 6 * d_model)
-        )
-
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.proj1 = nn.Linear(3, d_model)
-
-        self.attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
-        self.ff = nn.Sequential(
-            nn.Linear(d_model, 4 * d_model),
-            nn.GELU(),
-            nn.Linear(4 * d_model, d_model)
-        )
-
-    def forward(self, x, t, cond):
-        """
-        x: (B, N, d)
-        cond: (B, cond_dim)
-        """
-        B, N, d = x.shape
-        # concat t and cond
-        params = self.mlp_t(t)
-        gamma1, beta1, alpha1, gamma2, beta2, alpha2 = params.chunk(6, dim=-1)
-        gamma1, beta1, alpha1 = [p.view(B, 1, d) for p in (gamma1, beta1, alpha1)]
-        gamma2, beta2, alpha2 = [p.view(B, 1, d) for p in (gamma2, beta2, alpha2)]
-        #
-        x1 = x
-        # --- Attention ---
-        h = self.norm1(x)
-        h = gamma1 * h + beta1
-        attn_out, _ = self.attn(h, h, h)
-        x = x + alpha1 * attn_out
-        x = x + x1 + self.proj1(cond)
-        #
-        x2 = x
-        # --- FeedForward ---
-        h = self.norm2(x)
-        h = gamma2 * h + beta2
-        ff_out = self.ff(h)
-        x = x + alpha2 * ff_out
-        return x + x2
-
-class AdaLNZeroBlock_batch(nn.Module):
-    def __init__(self, d_model, t_dim, nhead=4):
-        super().__init__()
-        self.mlp_t = nn.Sequential(
-            #nn.SiLU(),
-            nn.Linear(t_dim, 6 * d_model)
-        )
-
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.proj1 = nn.Linear(21, 128)
-
-        self.attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
-        self.ff = nn.Sequential(
-            nn.Linear(d_model, 4 * d_model),
-            nn.GELU(),
-            nn.Linear(4 * d_model, d_model)
-        )
-
-    def forward(self, x, t, cond):
-        """
-        x: (B, N, d)
-        cond: (B, cond_dim)
-        """
-        B, N, d = x.shape
-        # concat t and cond
-        params = self.mlp_t(t)
-        gamma1, beta1, alpha1, gamma2, beta2, alpha2 = params.chunk(6, dim=-1)
-        gamma1, beta1, alpha1 = [p.view(1, N, d) for p in (gamma1, beta1, alpha1)]
-        gamma2, beta2, alpha2 = [p.view(1, N, d) for p in (gamma2, beta2, alpha2)]
-        #
-        x1 = x
-        # --- Attention ---
-        h = self.norm1(x)
-        h = gamma1 * h + beta1
-        attn_out, _ = self.attn(h, h, h)
-        x = x + alpha1 * attn_out
-        x = x + x1
-        x = x + self.proj1(cond)
-        #
-        x2 = x
-        # --- FeedForward ---
-        h = self.norm2(x)
-        h = gamma2 * h + beta2
-        ff_out = self.ff(h)
-        x = x + alpha2 * ff_out
-        return x + x2
-
-# ===== CGFM =====
-class cg2martini(nn.Module):
-    def __init__(self, d_model=64, n_layers=8, nhead=8, t_dim=32):
-        super().__init__()
-        self.transformer_layer = transformer_layer(24, 12, 7)
         self.time_emb = TimeEmbedding(t_dim)
         self.time_proj = nn.Sequential(
             nn.Linear(t_dim, t_dim * 4),
             nn.SiLU(),
-            nn.Linear(t_dim * 4, t_dim)
+            nn.Linear(t_dim * 4, t_dim),
         )
 
-        self.input_proj = nn.Linear(3, d_model)  # map (x_t: 3D coords) to d_model
-        self.blocks = nn.ModuleList([
-            AdaLNZeroBlock(d_model, t_dim, nhead=nhead)
-            for _ in range(n_layers)
-        ])
-        self.projection = nn.Linear(d_model, 3)
-        self.final_norm = nn.LayerNorm(d_model)
-
-    def forward(self, x_t, t, batch, rotate = None):
-        #
-        t_emb = self.time_proj(self.time_emb(t))  # (B, cond_dim)
-        x = self.input_proj(x_t)
-        #
-        if rotate == None:
-            x_c = self.transformer_layer(batch.ndata["node_feat_0"].squeeze(2), batch.ndata["node_feat_1"].view(-1,12))
-        else:
-            points_rot = torch.einsum('bij,bkj->bki', rotate, batch.ndata["node_feat_1"])
-            x_c = self.transformer_layer(batch.ndata["node_feat_0"].squeeze(2), points_rot.reshape(-1,12))
-        #
-        for blk in self.blocks:
-            x = blk(x, t_emb, x_c)
-        x = self.final_norm(x)
-        #
-        return self.projection(x)
-    
-    def step(self, x_t: torch.Tensor, t_start: torch.Tensor, t_end: torch.Tensor, batch: dgl.DGLGraph, guidance: torch.Tensor = None) -> torch.Tensor:
-        t_start = t_start.view(1, 1).expand(x_t.shape[0], 1).unsqueeze(-1)
-        t_end = t_end.view(1, 1).expand(x_t.shape[0], 1).unsqueeze(-1)
-        #
-        # Use midpoint ODE solver
-        #return x_t + (t_end - t_start) * self(
-        #    x_t + self(x_t, t_start, batch) * (t_end - t_start) / 2,
-        #    t_start + (t_end - t_start) / 2, batch
-        #)
-        if guidance == None:
-            return x_t + (t_end - t_start) * self(x_t, t_start, batch)
-        else:
-            return x_t + (t_end - t_start) * (self(x_t, t_start, batch) + guidance)
-
-class cg2martini_tri(nn.Module):
-    def __init__(self, d_model=64, n_layers=8, nhead=8, t_dim=32):
-        super().__init__()
-        self.transformer_layer = transformer_layer(30, 21, 7)
-        self.time_emb = TimeEmbedding(t_dim)
-        self.time_proj = nn.Sequential(
-            nn.Linear(t_dim, t_dim * 4),
+        self.input_proj = nn.Sequential(
+            nn.Linear(coord_dim, 512),
             nn.SiLU(),
-            nn.Linear(t_dim * 4, t_dim)
+            nn.LayerNorm(512),
+            nn.Linear(512, d_model),
         )
 
-        self.input_proj = nn.Linear(3, d_model)  # map (x_t: 3D coords) to d_model
-        self.blocks = nn.ModuleList([
-            AdaLNZeroBlock(d_model, t_dim, nhead=nhead)
-            for _ in range(n_layers)
-        ])
-        self.projection = nn.Linear(d_model, 3)
-        self.final_norm = nn.LayerNorm(d_model)
-
-    def forward(self, x_t, t, batch, info, rotate = None):
-        #
-        t_emb = self.time_proj(self.time_emb(t))  # (B, cond_dim)
-        x = self.input_proj(x_t)
-        tri_info = self.cal_tri(info)
-        tri_info_v1, tri_info_v2, tri_info_v3 = self.cal_tri_vec(info)
-        #
-        if rotate == None:
-            x_c = self.transformer_layer(torch.cat([batch.ndata["node_feat_0"].squeeze(2), tri_info], dim=1), 
-                                         torch.cat([batch.ndata["node_feat_1"].view(-1,12),tri_info_v1.squeeze(1),tri_info_v2.squeeze(1),tri_info_v3.squeeze(1)],dim=1)
-                                         )
-        else:
-            points_rot = torch.einsum('bij,bkj->bki', rotate, batch.ndata["node_feat_1"])
-            points_rot1 = torch.einsum('bij,bkj->bki', rotate, tri_info_v1).squeeze(1)
-            points_rot2 = torch.einsum('bij,bkj->bki', rotate, tri_info_v2).squeeze(1)
-            points_rot3 = torch.einsum('bij,bkj->bki', rotate, tri_info_v3).squeeze(1)
-            #
-            x_c = self.transformer_layer(torch.cat([batch.ndata["node_feat_0"].squeeze(2), tri_info], dim=1), 
-                                         torch.cat([points_rot.reshape(-1,12),points_rot1,points_rot2,points_rot3], dim=1)    
-                                        )
-        #
-        for blk in self.blocks:
-            x = blk(x, t_emb, x_c)
-        x = self.final_norm(x)
-        #
-        return self.projection(x)
-    
-    def step(self, x_t: torch.Tensor, t_start: torch.Tensor, t_end: torch.Tensor, batch: dgl.DGLGraph, info: torch.Tensor, guidance: torch.Tensor = None) -> torch.Tensor:
-        t_start = t_start.view(1, 1).expand(x_t.shape[0], 1).unsqueeze(-1)
-        t_end = t_end.view(1, 1).expand(x_t.shape[0], 1).unsqueeze(-1)
-        #
-        if guidance == None:
-            return x_t + (t_end - t_start) * self(x_t, t_start, batch, info)
-        else:
-            return x_t + (t_end - t_start) * (self(x_t, t_start, batch, info) + guidance)
-    #
-    def cal_tri(self, info):
-        tri_feature = []
-        tri_dis = self.neighbor_distances_loop(info)
-        tri_anga, tri_angb, tri_angc = self.triangle_angles(tri_dis[:,0].unsqueeze(1), tri_dis[:,1].unsqueeze(1), tri_dis[:,2].unsqueeze(1))
-        return torch.cat([tri_dis,tri_anga,tri_angb,tri_angc],dim=1)
-    #
-    def cal_tri_vec(self, info):
-        v1 = info[:,0,:] - info[:,1,:]
-        v2 = info[:,1,:] - info[:,2,:]
-        v3 = info[:,2,:] - info[:,0,:]
-        return v1.unsqueeze(1), v2.unsqueeze(1), v3.unsqueeze(1)
-    #
-    def triangle_angles(self, a, b, c):
-        # 避免浮點誤差造成 cos 超出 [-1, 1]
-        def safe_acos(x):
-            return torch.acos(torch.clamp(x, -1.0, 1.0))
-        
-        # 餘弦定理
-        A = safe_acos((b**2 + c**2 - a**2) / (2 * b * c))
-        B = safe_acos((a**2 + c**2 - b**2) / (2 * a * c))
-        C = safe_acos((a**2 + b**2 - c**2) / (2 * a * b))
-        
-        # 轉為角度（degree）
-        A = torch.rad2deg(A)
-        B = torch.rad2deg(B)
-        C = torch.rad2deg(C)
-
-        return A, B, C
-    #
-    def neighbor_distances_loop(self, pts):
-        # pts: (b, n, 3) — 支援任意點數 n
-        b, n, _ = pts.shape
-
-        # 相鄰距離 (P1→P2, P2→P3, ..., P(n-1)→Pn)
-        diff_main = pts[:, 1:, :] - pts[:, :-1, :]  # (b, n-1, 3)
-        dist_main = torch.norm(diff_main, dim=-1)  # (b, n-1)
-
-        # 首尾距離 (Pn→P1)
-        diff_loop = pts[:, 0, :] - pts[:, -1, :]  # (b, 3)
-        dist_loop = torch.norm(diff_loop, dim=-1).unsqueeze(1)  # (b, 1)
-
-        # 結合輸出
-        dist_all = torch.cat([dist_main, dist_loop], dim=1)  # (b, n)
-        return dist_all
-
-
-class cg2martini_batch(nn.Module):
-    def __init__(self, d_model=128, n_layers=8, nhead=8, t_dim=32):
-        super().__init__()
-        self.transformer_layer2 = transformer_layer2(24, 12, 7)
-        self.time_emb = TimeEmbedding(t_dim)
-        self.time_proj = nn.Sequential(
-            nn.Linear(t_dim, t_dim * 4),
+        self.cond_proj = nn.Sequential(
+            nn.Linear(feats_dim, 512),
             nn.SiLU(),
-            nn.Linear(t_dim * 4, t_dim)
+            nn.LayerNorm(512),
+            nn.Linear(512, d_model),
         )
 
-        self.input_proj = nn.Linear(21, d_model)  # map (x_t: 3D coords) to d_model
-        self.blocks = nn.ModuleList([
-            AdaLNZeroBlock_batch(d_model, t_dim, nhead=nhead)
-            for _ in range(n_layers)
-        ])
-        self.projection = nn.Linear(d_model, 21)
+        self.blocks = nn.ModuleList([AdaLNZeroBlock(d_model, t_dim, nhead=nhead) for _ in range(n_layers)])
+
+        if mode == "cg2martini":
+            self.projection = nn.Sequential(
+                nn.Linear(d_model, 64),
+                nn.SiLU(),
+                nn.LayerNorm(64),
+                nn.Linear(64, 21),
+            )
+        else:
+            self.projection = nn.Sequential(
+                nn.Linear(d_model, 512),
+                nn.SiLU(),
+                nn.LayerNorm(512),
+                nn.Linear(512, 256),
+                nn.SiLU(),
+                nn.LayerNorm(256),
+                nn.Linear(256, output_dim),
+            )
         self.final_norm = nn.LayerNorm(d_model)
 
-    def forward(self, x_t, t, batch, rotate = None):
-        #
-        t_emb = self.time_proj(self.time_emb(t))  # (B, cond_dim)
-        x_t = x_t.reshape(1, -1, 21)
-        x = self.input_proj(x_t)
-        #
-        if rotate == None:
-            x_c = self.transformer_layer2(batch.ndata["node_feat_0"].squeeze(2), batch.ndata["node_feat_1"].view(-1,12))
+    def forward(self, x_t, t, batch, dccm=None):
+        B, L, E, d = x_t.shape
+
+        if dccm is None:
+            pass
+        elif len(dccm.shape) == 2:
+            dccm = self.rbfs_proj(self.rbfs(dccm)).permute(2, 0, 1)
         else:
-            points_rot = torch.einsum('bij,bkj->bki', rotate, batch.ndata["node_feat_1"])
-            x_c = self.transformer_layer2(batch.ndata["node_feat_0"].squeeze(2), points_rot.reshape(-1,12))
-        #
-        x_c  = x_c.reshape(1, -1, 21)      
+            dccm_embed = [self.rbfs(i).unsqueeze(0) for i in dccm]
+            dccm = self.rbfs_proj(self.rbfs_norm(torch.cat(dccm_embed, dim=0)))
+            dccm = dccm.permute(0, 3, 1, 2).reshape(-1, L, L)
+
+        t_emb = self.time_proj(self.time_emb(t))
+        x = self.input_proj(x_t.view(B, L, self.coord_dim))
+        x_c = self.cond_proj(batch)
 
         for blk in self.blocks:
-            x = blk(x, t_emb, x_c)
+            if dccm is not None:
+                x = blk(x, t_emb, x_c, dccm)
+            else:
+                x = blk(x, t_emb, x_c)
         x = self.final_norm(x)
-        x = self.projection(x)
-        x = x.reshape(-1, 7, 3)
-        #
-        return x
-    
-    def step(self, x_t: torch.Tensor, t_start: torch.Tensor, t_end: torch.Tensor, batch: dgl.DGLGraph) -> torch.Tensor:
-        t_start = t_start.view(1, 1).expand(x_t.shape[0], 1).unsqueeze(-1)
-        t_end = t_end.view(1, 1).expand(x_t.shape[0], 1).unsqueeze(-1)
-        #
-        # Use midpoint ODE solver
-        #return x_t + (t_end - t_start) * self(
-        #    x_t + self(x_t, t_start, batch) * (t_end - t_start) / 2,
-        #    t_start + (t_end - t_start) / 2, batch
-        #)
-        return x_t + (t_end - t_start) * self(x_t, t_start, batch)
-    
+        return self.projection(x).reshape(B, L, -1, 3)
 
-#-----------------------#
-class ThreePointMLP(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(9, 64),
-            nn.ReLU(),
-            nn.Linear(64, 3)
-        )
-    
-    def forward(self, x):
-        return self.net(x)
+    def step(self, x_t: torch.Tensor, t_start: torch.Tensor, t_end: torch.Tensor, batch, dccm: torch.Tensor = None) -> torch.Tensor:
+        t_start = t_start.view(1, 1).expand(x_t.shape[1], 1).unsqueeze(0).repeat(x_t.shape[0], 1, 1)
+        t_end = t_end.view(1, 1).expand(x_t.shape[1], 1).unsqueeze(0).repeat(x_t.shape[0], 1, 1)
+        if self.mode == "cg2martini":
+            start_index = x_t.shape[2] - 7
+            return x_t[:, :, start_index:, :] + (t_end.unsqueeze(-1) - t_start.unsqueeze(-1)) * self(x_t, t_start, batch, dccm)
+        else:
+            return x_t[:, :, 6:, :] + (t_end.unsqueeze(-1) - t_start.unsqueeze(-1)) * self(x_t, t_start, batch, dccm)
