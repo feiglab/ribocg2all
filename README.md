@@ -41,7 +41,7 @@ pip install -e .
 2. Run inference with CLI
 ```bash
 # Inference
-ribocg2all --input "..." --output "..." --mode_na "..." --mode_prot "..." --weights "..." --minimize
+ribocg2all --input "..." --output "..." --mode_na "..." --mode_prot "..." --mode_disorder --weights "..." --minimize
 ```
 ```bash
  --input INPUT         Input CG PDB file or directory
