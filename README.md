@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="image/ribocg2all.jpg" width="400"/>
+  <img src="image/ribocg2all.png" width="400"/>
 </p>
 
 

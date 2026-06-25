@@ -7,6 +7,7 @@ from .dataloader import (
     NucleotideDatasetPredictionCG_file,
     NucleotideDatasetPredictionCG_aug,
 )
+from .mapping import fix_duplicate_resids
 from .models import DiT_FM
 from psfgen import PsfGen
 import time
@@ -153,15 +154,19 @@ def move_without_pad(coords):
     return coords_centered, centroid
 
 
-def filter_res_seg(nums, labels, labels2):
+def filter_res_seg(nums, labels, labels2, group_key=None):
+    # group_key, if provided, is used to detect residue boundaries (e.g. resindices
+    # which are always unique per physical residue). nums still provides the actual
+    # values (resids) that appear in the output PDB.
+    _key = group_key if group_key is not None else nums
     seen = []
     unique_nums = []
-    prev_item = -999
-    for i, n in enumerate(nums):
-        if n != prev_item:
+    prev_item = object()  # sentinel
+    for i, k in enumerate(_key):
+        if k != prev_item:
             seen.append(i)
-            unique_nums.append(n)
-            prev_item = n
+            unique_nums.append(nums[i])
+            prev_item = k
     unique_labels = [labels[i] for i in seen]
     unique_labels2 = [labels2[i] for i in seen]
     return unique_nums, unique_labels, unique_labels2
@@ -253,6 +258,7 @@ class martini2aa:
             cg_model["martini"]["resids"],
             cg_model["martini"]["segids"],
             cg_model["martini"]["resname"],
+            group_key=cg_model["martini"].get("resindices"),
         )
 
         martini_pos, _ = cg_format_training([cg_model], mode="martini")
@@ -297,6 +303,7 @@ class martini2aa:
         return x
 
     def inference_from_file(self, filename: str, output: str, n_steps: int = 100):
+        filename = fix_duplicate_resids(filename)
         j = NucleotideDatasetPredictionCG_file(filename)
         data = j.__getitem__(0)
         cg_model = data["cg_data"]

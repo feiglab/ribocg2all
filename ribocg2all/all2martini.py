@@ -9,6 +9,7 @@ warnings.filterwarnings("ignore")
 
 from .models import DiT_FM
 from .dataloader import NucleotideDatasetPredictionCGFM
+from .mapping import fix_duplicate_resids
 
 
 def rebuild_martini(pred_, com_pos, mask, resname_key, segname_key, output_path="", device="cpu"):
@@ -95,6 +96,7 @@ class cg2martini:
 
     def inference(self, filename: str, output: str, n_steps=100, batch=1, temperature: float = 0.003):
         start_time = time.time()
+        filename = fix_duplicate_resids(filename)
         time_steps = torch.linspace(0, 1.0, n_steps + 1).to(self.device)
         j = NucleotideDatasetPredictionCGFM(filename, self.mapping_style, self.NA_type)
         data = j.__getitem__()

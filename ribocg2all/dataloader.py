@@ -748,9 +748,25 @@ def cg_format_training(cg_object, mode = None):
             indices_seg = [i for i, x in enumerate(cg_object[j]['segids']) if x == seg]
             coord_seg = np.array([cg_object[j]["coords"][i] for i in indices_seg])
             #
-            counter = Counter(martini_resid_seg)
-            keys = list(counter.keys())  
-            counts = list(counter.values())
+            # Group beads by residue. Prefer MDAnalysis resindices (always unique
+            # per physical residue) when available; otherwise fall back to
+            # consecutive resid grouping. Counter(resid) is wrong for MD-frame
+            # PDBs where duplicate resids can appear within the same segment.
+            martini_data = cg_object[j]["martini"]
+            if "resindices" in martini_data:
+                _group_ids = [martini_data["resindices"][i] for i in martini_indices_seg]
+            else:
+                _group_ids = martini_resid_seg
+            keys = []
+            counts = []
+            _cur_id = object()  # sentinel that never equals a real id
+            for _gid in _group_ids:
+                if _gid != _cur_id:
+                    keys.append(_gid)
+                    counts.append(1)
+                    _cur_id = _gid
+                else:
+                    counts[-1] += 1
             #
             start = 0
             for i in range(len(counts)):
@@ -765,11 +781,13 @@ def cg_format_training(cg_object, mode = None):
                 else:
                     coord_sel_pos = torch.from_numpy(coord_seg[i, :])
                     points_translated = coord_sel - coord_sel_pos
-             
-                # check size == 7
-                if points_translated.shape[0] != 7:
+
+                # Pad to exactly 7 beads; pyrimidines have 6, purines have 7
+                n_beads = points_translated.shape[0]
+                if n_beads < 7:
                     mask_list.append(i + total_resid)
-                    points_translated = torch.cat([points_translated, torch.tensor([[0,0,0]])], dim=0)
+                    padding = torch.zeros(7 - n_beads, 3)
+                    points_translated = torch.cat([points_translated, padding], dim=0)
                 coord_tensor.append(points_translated)
 
                 start += counts[i]
@@ -793,18 +811,26 @@ def cg_format_prediction(cg_object):
         resname_seg = [cg_object["resname"][i] for i in indices_seg]
         segname_seg = [cg_object["segids"][i] for i in indices_seg]
 
-        counter = Counter(resid_seg)
-        keys = list(counter.keys())    
-        counts = list(counter.values())
+        # Use resindices (unique per physical residue) when available so that
+        # duplicate resids in MD-frame PDBs don't collapse two residues into one.
+        _ri = cg_object.get("resindices")
+        _group_seg = [_ri[i] for i in indices_seg] if _ri is not None else resid_seg
+        keys = []
+        counts = []
+        _cur = object()
+        for _g in _group_seg:
+            if _g != _cur:
+                keys.append(_g)
+                counts.append(1)
+                _cur = _g
+            else:
+                counts[-1] += 1
         start = 0
         for i in range(len(counts)):
             coord_sel = torch.from_numpy(coord_seg[start:start + counts[i], :])
             total_resname.append(resname_seg[start])
             # shift
             center = coord_sel.mean(dim=0)      # shape = (3,)
-            # Always use a single averaged position per residue ([1, 3]) so that
-            # duplicate resids in MD-frame PDBs don't produce tensors of varying
-            # sizes that would cause torch.stack to fail.
             points_translated = center.unsqueeze(0)
             center_pos.append(center.unsqueeze(0))
             # check size == 7
@@ -1211,24 +1237,27 @@ class NucleotideDatasetPredictionCG_file(Dataset):
                 CG_data_bb4["martini"] = CG_data_bb4
                 #
                 # build input (get from CG model - BB1, BB2, BB3)
-                bb_index = get_first_three_indices_flat_list(CG_data_bb4['resids'])
+                # Use resindices (unique per physical residue) so that duplicate
+                # resids in MD-frame PDBs don't collapse two residues into one.
+                _group_key = CG_data_bb4.get('resindices', CG_data_bb4['resids'])
+                bb_index = get_first_three_indices_flat_list(_group_key)
                 resname_key = [self.NA_table[CG_data_bb4['resname'][i]] for i in bb_index[::3]]
                 resname_list = [CG_data_bb4['resname'][i] for i in bb_index[::3]]
                 embed_vector = self.embed_model(torch.tensor(resname_key))
                 #
-                # mask 
+                # mask
                 for res in resname_list:
                     mask_.append(mask_list[res])
                     res_.append(sc_atom_list[res])
                 #
-                # 4-bead feature 
-                bb_index_bb4 = get_first_three_indices_flat_list(CG_data_bb4['resids'])
+                # 4-bead feature
+                bb_index_bb4 = get_first_three_indices_flat_list(_group_key)
                 bb_coord_bb4 = [CG_data_bb4['coords'][i] for i in bb_index_bb4]
                 bb4_feature = []
                 for ck_ in range(int(len(bb_index_bb4)/3)):
                     real_index = bb_index_bb4[ck_*3]
                     bb4_feature.append(calculate_4points_properties(CG_data_bb4['coords'][real_index:real_index+4]))
-                    
+
 
             except:
                 print(traceback.format_exc())
@@ -1504,24 +1533,25 @@ class NucleotideDatasetPredictionCG_aug(Dataset):
                 CG_data_bb4["martini"] = CG_data_bb4
                 #
                 # build input (get from CG model - BB1, BB2, BB3)
-                bb_index = get_first_three_indices_flat_list(CG_data_bb4['resids'])
+                _group_key = CG_data_bb4.get('resindices', CG_data_bb4['resids'])
+                bb_index = get_first_three_indices_flat_list(_group_key)
                 resname_key = [self.NA_table[CG_data_bb4['resname'][i]] for i in bb_index[::3]]
                 resname_list = [CG_data_bb4['resname'][i] for i in bb_index[::3]]
                 embed_vector = self.embed_model(torch.tensor(resname_key))
                 #
-                # mask 
+                # mask
                 for res in resname_list:
                     mask_.append(mask_list[res])
                     res_.append(sc_atom_list[res])
                 #
-                # 4-bead feature 
-                bb_index_bb4 = get_first_three_indices_flat_list(CG_data_bb4['resids'])
+                # 4-bead feature
+                bb_index_bb4 = get_first_three_indices_flat_list(_group_key)
                 bb_coord_bb4 = [CG_data_bb4['coords'][i] for i in bb_index_bb4]
                 bb4_feature = []
                 for ck_ in range(int(len(bb_index_bb4)/3)):
                     real_index = bb_index_bb4[ck_*3]
                     bb4_feature.append(calculate_4points_properties(CG_data_bb4['coords'][real_index:real_index+4]))
-                    
+
 
             except:
                 print(traceback.format_exc())
@@ -1618,36 +1648,39 @@ class NucleotideDatasetPredictionCGFM(Dataset):
                     pos_segid = np.array([CG_data['coords'][i] for i in indices_seg])
                     resname_segid = [CG_data['resname'][i] for i in indices_seg]
                     resid_segid = [CG_data['resids'][i] for i in indices_seg]
-                    
+                    # Use resindices (unique per physical residue) when available so
+                    # duplicate resids in MD-frame PDBs are handled correctly.
+                    _ri = CG_data.get('resindices')
+                    _group_seg = [_ri[i] for i in indices_seg] if _ri is not None else resid_segid
+
                     #
                     # build input (get from CG model - BB1, BB2, BB3)
-                    # Use dict.fromkeys to deduplicate while preserving insertion order,
-                    # matching the training parser and handling duplicate resids in MD frames.
-                    uni_resid = list(dict.fromkeys(resid_segid))
+                    bb_index = get_first_three_indices_flat_list(_group_seg)
                     if self.mode in ['martini', 'pc4pn']:
-                        bb_index = get_first_three_indices_flat_list(resid_segid)
                         resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
                     else:
-                        # Build resname_key from uni_resid (first occurrence per resid) so
-                        # its length matches coord_key when duplicate resids are present.
-                        first_occ = {}
-                        for j, v in enumerate(resid_segid):
-                            if v not in first_occ:
-                                first_occ[v] = j
-                        resname_key = [self.NA_table[resname_segid[first_occ[ci_]]] for ci_ in uni_resid]
+                        resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
 
+                    # unique group ids preserving insertion order
+                    uni_group = list(dict.fromkeys(_group_seg))
+                    # corresponding resids for PDB output (may still be non-unique)
+                    _group_to_resid = {}
+                    for _g, _r in zip(_group_seg, resid_segid):
+                        if _g not in _group_to_resid:
+                            _group_to_resid[_g] = _r
+                    uni_resid = [_group_to_resid[g] for g in uni_group]
                     resid_uniq = np.array(([int(i) for i in uni_resid]))
                     coord_key = []
                     coord_key_3p = []
 
-                    # for center of mass
-                    for ci_ in uni_resid:
-                        indices = [i for i, v in enumerate(resid_segid) if v == ci_]
+                    # for center of mass — group by resindex, not resid
+                    for gi_ in uni_group:
+                        indices = [i for i, v in enumerate(_group_seg) if v == gi_]
                         coord_key.append(np.mean(pos_segid[indices], axis = 0))
                     #
                     if self.mode == "pc4pn":
-                        for ci_ in uni_resid:
-                            indices = [i for i, v in enumerate(resid_segid) if v == ci_]
+                        for gi_ in uni_group:
+                            indices = [i for i, v in enumerate(_group_seg) if v == gi_]
                             coord_key_3p.append(torch.from_numpy(pos_segid[indices]).unsqueeze(0))
 
                     ## geomertic parameter - bond (4) + angle (1) + torsion (8)

@@ -1,6 +1,61 @@
+import os
+import atexit
+import tempfile
 import MDAnalysis as mda
 import numpy as np
 import shutil
+
+def fix_duplicate_resids(input_path):
+    """
+    Return a PDB path guaranteed to have unique resids within each segment.
+
+    If all segments already have unique resids the original path is returned
+    unchanged (no file is written).  If duplicates are found, a temp PDB is
+    written where each segment's residues are renumbered sequentially starting
+    from that segment's original first resid, and that temp path is returned.
+    The temp file is deleted automatically when the process exits.
+    """
+    u = mda.Universe(input_path)
+
+    needs_fix = any(
+        len(seg.residues.resids) != len(set(seg.residues.resids.tolist()))
+        for seg in u.segments
+    )
+    if not needs_fix:
+        return input_path
+
+    # Renumber each segment sequentially from its original first resid
+    for seg in u.segments:
+        start = int(seg.residues.resids[0])
+        seg.residues.resids = np.arange(start, start + len(seg.residues), dtype=int)
+
+    # Write corrected PDB to a temp file
+    fd, tmp_path = tempfile.mkstemp(suffix=".pdb")
+    os.close(fd)
+    atexit.register(os.unlink, tmp_path)   # auto-clean on process exit
+
+    with open(tmp_path, "w") as f:
+        for atom in u.atoms:
+            chain = atom.segid[0] if atom.segid else "A"
+            seg_field = (atom.segid[:4] if atom.segid else "    ")
+            f.write(
+                "ATOM  {serial:5d} {name:<4s} {resname:>3s} {chain:1s}{resid:4d}    "
+                "{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00      {segid:<4s}  A\n".format(
+                    serial=int(atom.index) + 1,
+                    name=atom.name,
+                    resname=atom.resname,
+                    chain=chain,
+                    resid=int(atom.resid),
+                    x=float(atom.position[0]),
+                    y=float(atom.position[1]),
+                    z=float(atom.position[2]),
+                    segid=seg_field,
+                )
+            )
+
+    print(f"[fix_duplicate_resids] duplicate resids detected, fixed copy written to {tmp_path}")
+    return tmp_path
+
 
 # Define mapping table
 mapping_table = {
@@ -204,11 +259,12 @@ def cg_parser_format(path):
 
     # 整理成 data_dict
     data_dict = {
-        "index": atoms.indices.tolist(),       # index
-        "name": atoms.names.tolist(),          # name
-        "resname": atoms.resnames.tolist(),    # resname
-        "resids": atoms.resids.tolist(),       # resid
-        "coords": atoms.positions.copy(),      # coords
+        "index": atoms.indices.tolist(),           # index
+        "name": atoms.names.tolist(),              # name
+        "resname": atoms.resnames.tolist(),        # resname
+        "resids": atoms.resids.tolist(),           # resid
+        "resindices": atoms.resindices.tolist(),   # unique per residue regardless of resid
+        "coords": atoms.positions.copy(),          # coords
         'segids': atoms.segids.tolist()
     }
     return data_dict
@@ -585,6 +641,7 @@ def pc4pn_mapping(path, mode = "train", NA_type = "RNA", output_path = ""):
     names = []
     types = []
     resids = []
+    resindices = []
     resnames = []
     segids = []
     segids_list = []
@@ -647,16 +704,19 @@ def pc4pn_mapping(path, mode = "train", NA_type = "RNA", output_path = ""):
                     resname = "DT"
 
 
+                # Use res.atoms to scope selection to this specific physical residue.
+                # A universe-level select_atoms(f"resid {resid}") returns atoms from
+                # ALL residues sharing that resid, which breaks when resids repeat.
                 for atom_item in ["P", "C4'"]:
-                    atoms = u.select_atoms(f"segid {seg.segid} and resid {resid} and name {atom_item}")
+                    atoms = res.atoms.select_atoms(f"name {atom_item}")
                     if len(atoms) == 0:
-                        atoms = u.select_atoms(f"segid {seg.segid} and resid {resid} and name O5'")
+                        atoms = res.atoms.select_atoms("name O5'")
                     atoms_name = atoms.names
                     atoms_coord = atoms.positions
-                    #atoms_resname = atoms.resnames
                     names.append(atoms_name[0])
                     index.append(bead_index)
                     resids.append(resid)
+                    resindices.append(res.resindex)
                     types.append(atoms_name[0])
                     resnames.append(resname)
                     cg_coords.append(atoms_coord[0])
@@ -664,20 +724,20 @@ def pc4pn_mapping(path, mode = "train", NA_type = "RNA", output_path = ""):
 
                     bead_index += 1
                 #
-                atoms = u.select_atoms(f"segid {seg.segid} and resid {resid} and name N9")
+                atoms = res.atoms.select_atoms("name N9")
                 if len(atoms) == 0:
-                    atoms = u.select_atoms(f"segid {seg.segid} and resid {resid} and name N1")
+                    atoms = res.atoms.select_atoms("name N1")
                 atoms_name = atoms.names
                 atoms_coord = atoms.positions
-                #atoms_resname = atoms.resnames
                 names.append(atoms_name[0])
                 index.append(bead_index)
                 resids.append(resid)
+                resindices.append(res.resindex)
                 types.append(atoms_name[0])
                 resnames.append(resname)
                 cg_coords.append(atoms_coord[0])
                 segids_list.append(chainid)
-                bead_index += 1  
+                bead_index += 1
                 resid_index += 1
                 
         else:
@@ -713,6 +773,7 @@ def pc4pn_mapping(path, mode = "train", NA_type = "RNA", output_path = ""):
         'name': types,
         'resname': resnames,
         'resids': resids,
+        'resindices': resindices,
         'coords': cg_coords,
         'segids': segids_list
     }
