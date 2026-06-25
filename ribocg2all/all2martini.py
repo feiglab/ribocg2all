@@ -1,6 +1,5 @@
 from torch.utils.data import DataLoader
 import torch
-import math as _math
 import time
 import numpy as np
 import warnings
@@ -70,140 +69,6 @@ def dm(coord_key):
     return torch.from_numpy(dist_matrix).to(torch.float32)
 
 
-def compute_overlap_score(tensor, mask=None, threshold=3.0, block_diag_mask=None):
-    """
-    Args:
-        tensor: (B, L, 7, 3)
-        mask:   (M,) 1D int tensor of bead indices (flattened) to exclude
-        threshold: clash distance threshold in Angstroms
-        block_diag_mask: precomputed (L*7, L*7) bool mask for intra-residue pairs
-    Returns:
-        clash: (B,) number of clashing bead pairs per batch item
-        (left_index, right_index): each (N_clashes, 3) with [batch, residue, bead] indices
-    """
-    B, L, E, d = tensor.shape
-    x_flatten = tensor.view(B, L * E, d)
-    dist_matrix = torch.cdist(x_flatten, x_flatten, p=2)
-
-    # vectorized residue-type mask
-    if mask is not None and len(mask) > 0:
-        dist_matrix[:, mask, :] = 999
-        dist_matrix[:, :, mask] = 999
-
-    # vectorized intra-residue block mask
-    if block_diag_mask is None:
-        block_diag_mask = torch.block_diag(
-            *[torch.ones(E, E, dtype=torch.bool, device=tensor.device)] * L
-        )
-    dist_matrix[:, block_diag_mask] = 999
-
-    upper_tri = torch.triu(dist_matrix, diagonal=1)
-    clash_mask = (upper_tri > 0) & (upper_tri <= threshold)
-    clash = clash_mask.sum(dim=(1, 2))
-
-    clash_index = torch.nonzero(clash_mask)
-    residue_index = torch.div(clash_index[:, 1:], E, rounding_mode='trunc')
-    bead_index = clash_index[:, 1:] - residue_index * E
-    left_index  = torch.stack([clash_index[:, 0], residue_index[:, 0], bead_index[:, 0]], dim=1)
-    right_index = torch.stack([clash_index[:, 0], residue_index[:, 1], bead_index[:, 1]], dim=1)
-    return clash, (left_index, right_index)
-
-# MARTINI 3 nucleotide bead sigma values (Å): BB1, BB2, BB3, SC1, SC2, SC3, SC4
-_BEAD_SIGMA = torch.tensor([4.7, 4.1, 4.1, 3.5, 3.5, 3.5, 3.5])
-_PURINES = {'A', 'G', 'DA', 'DG'}
-
-
-def martini_nucleotide_energy(x, resnames, lj_valid_pairs=None):
-    """
-    Approximate MARTINI 3 bonded + non-bonded energy for nucleotide structures.
-
-    Non-bonded term uses harmonic soft repulsion (not LJ 12-6) to avoid
-    gradient explosion: V = 0.5 * k_rep * max(0, sigma_ij - r)^2
-
-    Args:
-        x:              (B, L, 7, 3) in Å, requires_grad must be True for guidance
-        resnames:       list[str] of length L, each in {A,G,C,U,DA,DG,DC,DT}
-        lj_valid_pairs: (L*7, L*7) precomputed bool mask for valid non-bonded pairs
-                        (upper-triangle, intra-residue and 1-2 bonds excluded,
-                         pyrimidine dummy SC4 beads excluded)
-    Returns:
-        energy: (B,) total energy per batch item
-    """
-    B, L, E, _ = x.shape
-    device = x.device
-    is_purine = torch.tensor(
-        [r in _PURINES for r in resnames], dtype=torch.float32, device=device
-    )  # (L,)
-
-    energy = x.new_zeros(B)
-
-    def _bond(pi, pj, r0, k):
-        r = torch.linalg.vector_norm(pi - pj, dim=-1)   # (B, N)
-        return (0.5 * k * (r - r0).pow(2)).sum(-1)       # (B,)
-
-    def _angle(pi, pj, pk, t0, k):
-        v1 = pi - pj
-        v2 = pk - pj
-        cos_t = (v1 * v2).sum(-1) / (v1.norm(dim=-1) * v2.norm(dim=-1) + 1e-8)
-        cos_t = cos_t.clamp(-1 + 1e-6, 1 - 1e-6)
-        return (0.5 * k * (torch.acos(cos_t) - t0).pow(2)).sum(-1)
-
-    # --- intra-residue bonds (all residues) ---
-    energy += _bond(x[:, :, 0], x[:, :, 1], 3.06, 30.0)   # BB1-BB2
-    energy += _bond(x[:, :, 1], x[:, :, 2], 2.57, 40.0)   # BB2-BB3
-    energy += _bond(x[:, :, 3], x[:, :, 4], 2.35, 35.0)   # SC1-SC2
-    energy += _bond(x[:, :, 4], x[:, :, 5], 2.50, 35.0)   # SC2-SC3
-
-    # BB3-SC1: r0 depends on purine vs pyrimidine
-    r0_bb3_sc1 = torch.where(
-        is_purine.bool(), x.new_full((L,), 3.05), x.new_full((L,), 3.12)
-    )  # (L,)
-    d = torch.linalg.vector_norm(x[:, :, 2] - x[:, :, 3], dim=-1)  # (B, L)
-    energy += (0.5 * 38.0 * (d - r0_bb3_sc1).pow(2)).sum(-1)
-
-    # Purine ring bonds: SC3-SC4 and SC4-SC1 (ring closure)
-    d56 = torch.linalg.vector_norm(x[:, :, 5] - x[:, :, 6], dim=-1)  # (B, L)
-    d63 = torch.linalg.vector_norm(x[:, :, 6] - x[:, :, 3], dim=-1)  # (B, L)
-    energy += (0.5 * 35.0 * (d56 - 2.40).pow(2) * is_purine).sum(-1)
-    energy += (0.5 * 30.0 * (d63 - 2.87).pow(2) * is_purine).sum(-1)
-
-    # --- inter-residue backbone bond: BB3(i)-BB1(i+1) ---
-    if L > 1:
-        energy += _bond(x[:, :-1, 2], x[:, 1:, 0], 3.90, 20.0)
-
-    # --- angle terms ---
-    t117 = _math.radians(117)
-    t108 = _math.radians(108)
-    t105 = _math.radians(105)
-    energy += _angle(x[:, :, 0], x[:, :, 1], x[:, :, 2], t117, 10.0)   # BB1-BB2-BB3
-    energy += _angle(x[:, :, 1], x[:, :, 2], x[:, :, 3], t108, 10.0)   # BB2-BB3-SC1
-    if L > 1:
-        # BB3(i)-BB1(i+1)-BB2(i+1)
-        energy += _angle(x[:, :-1, 2], x[:, 1:, 0], x[:, 1:, 1], t105, 10.0)
-
-    # --- non-bonded harmonic soft repulsion ---
-    # V = 0.5 * k_rep * max(0, sigma_ij - r)^2
-    # Zero gradient when r >= sigma_ij; bounded, smooth gradient for r < sigma_ij.
-    k_rep = 10.0
-    sigma_flat = _BEAD_SIGMA.to(device).unsqueeze(0).expand(L, -1).reshape(L * 7)  # (L*7,)
-    sigma_ij   = (sigma_flat.unsqueeze(0) + sigma_flat.unsqueeze(1)) / 2            # (L*7, L*7)
-
-    x_flat  = x.reshape(B, L * 7, 3)
-    dist    = torch.cdist(x_flat, x_flat)                                            # (B, L*7, L*7)
-    overlap = (sigma_ij.unsqueeze(0) - dist).clamp(min=0.0)                         # (B, L*7, L*7)
-    nb_energy = 0.5 * k_rep * overlap.pow(2)
-
-    if lj_valid_pairs is None:
-        blk  = torch.block_diag(*[torch.ones(7, 7, dtype=torch.bool, device=device)] * L)
-        excl = blk.clone()
-        for _i in range(L - 1):
-            excl[_i * 7 + 2, (_i + 1) * 7 + 0] = True
-            excl[(_i + 1) * 7 + 0, _i * 7 + 2] = True
-        upper = torch.triu(torch.ones(L * 7, L * 7, dtype=torch.bool, device=device), diagonal=1)
-        lj_valid_pairs = upper & ~excl
-
-    energy += (nb_energy * lj_valid_pairs.unsqueeze(0)).sum(dim=(1, 2))
-    return energy
 
 
 class cg2martini:
@@ -249,29 +114,6 @@ class cg2martini:
 
         x = (torch.randn_like(torch.zeros(batch, com_pos_valid.shape[0], 7, 3))).to(self.device) * temperature
         x += com_pos_valid_norm.unsqueeze(1).unsqueeze(0)
-
-        # precompute static masks (same for every diffusion step)
-        _E = 7
-        L = com_pos_valid.shape[0]
-        block_diag_mask = torch.block_diag(
-            *[torch.ones(_E, _E, dtype=torch.bool, device=self.device)] * L
-        )
-        # LJ exclusion mask: intra-residue blocks + 1-2 inter-residue backbone bonds
-        lj_excl = block_diag_mask.clone()
-        for _i in range(L - 1):
-            lj_excl[_i * _E + 2, (_i + 1) * _E + 0] = True
-            lj_excl[(_i + 1) * _E + 0, _i * _E + 2] = True
-        lj_upper = torch.triu(
-            torch.ones(L * _E, L * _E, dtype=torch.bool, device=self.device), diagonal=1
-        )
-        lj_valid_pairs = lj_upper & ~lj_excl
-        # Exclude pyrimidine dummy SC4 beads (zero-padded, bead index 6)
-        dummy_flat = (mask_list_valid * _E + (_E - 1)).to(self.device) if len(mask_list_valid) > 0 \
-            else torch.zeros(0, dtype=torch.long, device=self.device)
-        if len(dummy_flat) > 0:
-            lj_valid_pairs[dummy_flat, :] = False
-            lj_valid_pairs[:, dummy_flat] = False
-        ENERGY_LR = 0.005
 
         with torch.no_grad():
             for i in range(n_steps):
