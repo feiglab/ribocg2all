@@ -802,12 +802,14 @@ def cg_format_prediction(cg_object):
             total_resname.append(resname_seg[start])
             # shift
             center = coord_sel.mean(dim=0)      # shape = (3,)
-            points_translated = coord_sel
+            # Always use a single averaged position per residue ([1, 3]) so that
+            # duplicate resids in MD-frame PDBs don't produce tensors of varying
+            # sizes that would cause torch.stack to fail.
+            points_translated = center.unsqueeze(0)
             center_pos.append(center.unsqueeze(0))
             # check size == 7
             if resname_seg[start] in ["C", "U", "DT", "DC"]:
                 mask_list.append(i + total_resid)
-                #points_translated = torch.cat([points_translated, torch.tensor([[0,0,0]])], dim=0)
             coord_tensor.append(points_translated)
             segids_list.append(segname_seg[start])
 
@@ -1619,19 +1621,26 @@ class NucleotideDatasetPredictionCGFM(Dataset):
                     
                     #
                     # build input (get from CG model - BB1, BB2, BB3)
+                    # Use dict.fromkeys to deduplicate while preserving insertion order,
+                    # matching the training parser and handling duplicate resids in MD frames.
+                    uni_resid = list(dict.fromkeys(resid_segid))
                     if self.mode in ['martini', 'pc4pn']:
                         bb_index = get_first_three_indices_flat_list(resid_segid)
                         resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
                     else:
-                        bb_index = range(len(resid_segid))
-                        resname_key = [self.NA_table[resname_segid[i]] for i in bb_index]
-                        
-                    resid_uniq = np.array(([int(i) for i in list(set(resid_segid))]))
+                        # Build resname_key from uni_resid (first occurrence per resid) so
+                        # its length matches coord_key when duplicate resids are present.
+                        first_occ = {}
+                        for j, v in enumerate(resid_segid):
+                            if v not in first_occ:
+                                first_occ[v] = j
+                        resname_key = [self.NA_table[resname_segid[first_occ[ci_]]] for ci_ in uni_resid]
+
+                    resid_uniq = np.array(([int(i) for i in uni_resid]))
                     coord_key = []
                     coord_key_3p = []
 
                     # for center of mass
-                    uni_resid = sorted(list(set(resid_segid)))
                     for ci_ in uni_resid:
                         indices = [i for i, v in enumerate(resid_segid) if v == ci_]
                         coord_key.append(np.mean(pos_segid[indices], axis = 0))

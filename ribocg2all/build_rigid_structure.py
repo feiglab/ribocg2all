@@ -1496,7 +1496,7 @@ def align_fragment_fix(coords_batch, cg_model, output="", device = "cpu", mode =
             uniq_resid = list(set(resids_list))
             for i in uniq_resid:
                 target = [("A",str(i))]
-                gen.patch(patchname='DEO5', targets = target) 
+                gen.patch(patchname='DEO5', targets = target)
         else:
             gen.add_segment(segid="A", pdbfile=file_name+".pdb")
             #gen.add_segment(segid="A", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")
@@ -2142,7 +2142,7 @@ def rebuild2aa(coords_batch, cg_model, output="", device = "cpu"):
             uniq_resid = list(set(resids_list))
             for i in uniq_resid:
                 target = [("A",str(i))]
-                gen.patch(patchname='DEO5', targets = target) 
+                gen.patch(patchname='DEO5', targets = target)
         else:
             gen.add_segment(segid="A", pdbfile=file_name+".pdb")
             #gen.add_segment(segid="A", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")
@@ -2458,7 +2458,7 @@ def rebuild2aa_test(coords_batch, cg_model, output = ""):
             uniq_resid = list(set(resids_list))
             for i in uniq_resid:
                 target = [("A",str(i))]
-                gen.patch(patchname='DEO5', targets = target) 
+                gen.patch(patchname='DEO5', targets = target)
         else:
             gen.add_segment(segid="A", pdbfile=file_name+".pdb")
             #gen.add_segment(segid="A", pdbfile=file_name+".pdb", first = "5TER", last = "3TER")

@@ -291,37 +291,6 @@ class cg2martini:
                         condition_feature,
                         dccm=dm_feature,
                     )
-                
-                # Phase 1: overlap/clash guidance (t = 0.6 → 1.0)
-                if i >= 0.6 * n_steps:
-                    _, clash_info = compute_overlap_score(
-                        x, dummy_flat, block_diag_mask=block_diag_mask
-                    )
-                    if clash_info[0].shape[0] > 0:
-                        clash_vector = (
-                            x[clash_info[0][:, 0], clash_info[0][:, 1], clash_info[0][:, 2]]
-                          - x[clash_info[1][:, 0], clash_info[1][:, 1], clash_info[1][:, 2]]
-                        )
-                        clash_distance = torch.linalg.vector_norm(clash_vector, dim=1, keepdim=True)
-                        clash_vector_unit = clash_vector / (clash_distance + 1e-8)
-                        guidance_scale = 1.0 - 0.7 * (i - 0.6 * n_steps) / (0.4 * n_steps)
-                        clash_repulsive = guidance_scale * -(clash_distance - 3.0) * clash_vector_unit
-                        x[clash_info[0][:, 0], clash_info[0][:, 1], clash_info[0][:, 2]] += clash_repulsive
-                        x[clash_info[1][:, 0], clash_info[1][:, 1], clash_info[1][:, 2]] -= clash_repulsive
-
-                # Phase 2: aa2martini energy-based guidance (disabled)
-                # elif i >= 0.9 * n_steps:
-                #     guidance_scale = 1.0 - 0.7 * (i - 0.9 * n_steps) / (0.1 * n_steps)
-                #     with torch.enable_grad():
-                #         x_leaf = x.detach().requires_grad_(True)
-                #         energy_val = martini_nucleotide_energy(
-                #             x_leaf, resname_valid, lj_valid_pairs=lj_valid_pairs
-                #         )
-                #         energy_val.sum().backward()
-                #     step = guidance_scale * ENERGY_LR * x_leaf.grad       # (B, L, 7, 3)
-                #     step_norm = step.norm(dim=-1, keepdim=True)            # (B, L, 7, 1)
-                #     step = step * (0.3 / step_norm.clamp(min=0.3))
-                #     x = x - step
 
         x -= com_pos_valid_norm.unsqueeze(1).unsqueeze(0)
         martini_pos = rebuild_martini(x.cpu(), com_pos_valid, mask_list_valid, resname_valid, segname_valid, output_path=output)

@@ -485,6 +485,18 @@ _DEFAULT_CONSTRAIN = (
     "(protein and name N CA C O) or (nucleic and name C1' C2' C3' C4' O4' P)"
 )
 
+# First side-chain atom (orientation anchor), restrained more weakly than the
+# backbone so the attachment point is held while the rest of the side chain
+# relaxes:
+#   - protein         : CB
+#   - NA purine (A/G) : N9   (glycosidic N)
+#   - NA pyrimidine   : N1   (glycosidic N)
+_DEFAULT_CONSTRAIN_SC = (
+    "(protein and name CB) or "
+    "(resname ADE GUA A G DA DG and name N9) or "
+    "(resname CYT URA THY C U T DC DT and name N1)"
+)
+
 
 def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool = False) -> None:
     """Build PSF + energy-minimise *pdb_path* in-place (PSF mode, protein+NA).
@@ -496,6 +508,10 @@ def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool =
       - Protein backbone  (N, CA, C, O)
       - NA sugar pucker   (C1', C2', C3', C4', O4')
       - NA phosphate      (P)
+
+    First side-chain atom (weaker anchor, k = 100 kcal/mol/Å²):
+      - Protein           (CB)
+      - NA glycosidic N   (N9 purine / N1 pyrimidine)
 
     Writes ``<stem>.psf`` alongside the output PDB.  Failures are warnings
     and never abort the backmapping pipeline.
@@ -534,7 +550,7 @@ def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool =
 
     # ── Step 2: energy minimisation ──────────────────────────────────────────
     schedule = "disorder" if mode_disorder else ("complex" if is_complex else "simple")
-    print(f"  Minimising (schedule={schedule}, max_iter={max_iterations}, constrain: backbone + sugar pucker)...")
+    print(f"  Minimising (schedule={schedule}, max_iter={max_iterations}, constrain: backbone + sugar pucker + side-chain anchor)...")
     try:
         run_minimization(
             input_pdb=pdb_path,
@@ -543,6 +559,8 @@ def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool =
             param_files=param_files,
             constrain_selection=_DEFAULT_CONSTRAIN,
             force_constant=1000.0,
+            extra_constrain_selection=_DEFAULT_CONSTRAIN_SC,
+            extra_force_constant=100.0,
             max_iterations=max_iterations,
             tolerance=10.0,
             report_freq=report_freq,

@@ -189,12 +189,18 @@ def _add_position_restraints(
     positions,
     atom_indices: list[int],
     k_kJ_nm2: float,
+    param_name: str = "k",
 ) -> None:
-    """Attach harmonic position restraints E = ½k·Δr² to listed atoms."""
+    """Attach harmonic position restraints E = ½k·Δr² to listed atoms.
+
+    ``param_name`` names the global force constant.  Use a distinct name for
+    each restraint group so that multiple ``CustomExternalForce``s can coexist
+    in one system without colliding on a shared global parameter.
+    """
     force = openmm.CustomExternalForce(
-        "0.5*k*((x-x0)^2+(y-y0)^2+(z-z0)^2)"
+        f"0.5*{param_name}*((x-x0)^2+(y-y0)^2+(z-z0)^2)"
     )
-    force.addGlobalParameter("k", k_kJ_nm2)
+    force.addGlobalParameter(param_name, k_kJ_nm2)
     force.addPerParticleParameter("x0")
     force.addPerParticleParameter("y0")
     force.addPerParticleParameter("z0")
@@ -270,6 +276,8 @@ def _run_psf_minimization(
     max_iterations: int,
     tolerance: float,
     report_freq: int = 0,
+    extra_selection: str | None = None,
+    extra_k_kJ_nm2: float = 0.0,
 ) -> None:
     from openmm.app import CharmmPsfFile, CharmmParameterSet
 
@@ -301,6 +309,15 @@ def _run_psf_minimization(
         print(f"  Force constant: {k_kJ_nm2 / 418.4:.1f} kcal/mol/Å²"
               f"  =  {k_kJ_nm2:.0f} kJ/mol/nm²")
         _add_position_restraints(system, positions, indices, k_kJ_nm2)
+
+    if extra_selection:
+        extra_indices = _parse_selection(input_pdb, extra_selection)
+        print(f"  Side-chain restraint: {len(extra_indices)} atoms  ('{extra_selection}')")
+        print(f"  SC force constant   : {extra_k_kJ_nm2 / 418.4:.1f} kcal/mol/Å²"
+              f"  =  {extra_k_kJ_nm2:.0f} kJ/mol/nm²")
+        _add_position_restraints(
+            system, positions, extra_indices, extra_k_kJ_nm2, param_name="k_sc"
+        )
 
     integrator = openmm.LangevinMiddleIntegrator(
         300 * unit.kelvin, 1 / unit.picosecond, 0.002 * unit.picoseconds
@@ -335,6 +352,8 @@ def run_minimization(
     max_iterations: int = 0,
     tolerance: float = 10.0,
     report_freq: int = 0,
+    extra_constrain_selection: str | None = None,
+    extra_force_constant: float = 100.0,
 ) -> None:
     """Minimise the energy of a structure using OpenMM + CHARMM36 PSF mode.
 
@@ -356,6 +375,13 @@ def run_minimization(
     force_constant:
         Restraint spring constant in kcal/mol/Å².  Default 10.0.
         Converted internally to kJ/mol/nm² (× 418.4).
+    extra_constrain_selection:
+        Optional second MDAnalysis selection restrained as an independent
+        harmonic position-restraint group (e.g. the first side-chain atom).
+        Pass *None* (default) to skip the second group.
+    extra_force_constant:
+        Spring constant in kcal/mol/Å² for ``extra_constrain_selection``.
+        Default 100.0.
     max_iterations:
         Maximum L-BFGS iterations.  ``0`` runs until convergence (default).
     tolerance:
@@ -365,6 +391,7 @@ def run_minimization(
         per-step reporting.  Typical: ``100`` for long runs, ``5`` for short.
     """
     k_kJ_nm2 = force_constant * 418.4   # kcal/mol/Å² → kJ/mol/nm²
+    extra_k_kJ_nm2 = extra_force_constant * 418.4
 
     if psf_file is None:
         print("  Auto-generating PSF via psfgen...")
@@ -382,6 +409,8 @@ def run_minimization(
                 max_iterations=max_iterations,
                 tolerance=tolerance,
                 report_freq=report_freq,
+                extra_selection=extra_constrain_selection,
+                extra_k_kJ_nm2=extra_k_kJ_nm2,
             )
         finally:
             if os.path.exists(tmp.name):
@@ -397,6 +426,8 @@ def run_minimization(
             max_iterations=max_iterations,
             tolerance=tolerance,
             report_freq=report_freq,
+            extra_selection=extra_constrain_selection,
+            extra_k_kJ_nm2=extra_k_kJ_nm2,
         )
 
 
@@ -456,6 +487,18 @@ Examples
         help="Restraint force constant in kcal/mol/Å² (default: 10.0)",
     )
     parser.add_argument(
+        "--constrain-sc", type=str, default=None, metavar="SELECTION",
+        help=(
+            "Optional second MDAnalysis selection restrained as an independent "
+            "harmonic group (e.g. the first side-chain atom: "
+            "\"(protein and name CB) or (resname ADE GUA and name N9) or (resname CYT URA THY and name N1)\")"
+        ),
+    )
+    parser.add_argument(
+        "--force-constant-sc", type=float, default=100.0, metavar="FLOAT",
+        help="Force constant in kcal/mol/Å² for --constrain-sc (default: 100.0)",
+    )
+    parser.add_argument(
         "--max-iter", type=int, default=0, metavar="INT",
         help="Max minimisation iterations; 0 = run until convergence (default: 0)",
     )
@@ -480,6 +523,8 @@ Examples
         max_iterations=args.max_iter,
         tolerance=args.tolerance,
         report_freq=args.report_freq,
+        extra_constrain_selection=args.constrain_sc,
+        extra_force_constant=args.force_constant_sc,
     )
 
 
