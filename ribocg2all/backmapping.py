@@ -227,12 +227,16 @@ _PROT_MODE_CANONICAL = (
 )
 
 
-def _add_common_na_args(parser: argparse.ArgumentParser) -> None:
-    """Add NA/protein/minimisation flags shared by both CLI modes."""
-    parser.add_argument("--mode_na", type=str, default="com",
+def get_parameter():
+    parser = argparse.ArgumentParser(
+        description="Back-mapping from Coarse-Grained to All-Atom (Nucleic acid / Protein / Complex)"
+    )
+    parser.add_argument("--input",       type=str, required=True,  help="Input CG PDB file or directory")
+    parser.add_argument("--output_path", type=str, required=True,  help="Output directory path")
+    parser.add_argument("--mode_na",     type=str, default="com",
                         help=f"CG style for nucleic acids (default: com). "
                              f"Choices: {', '.join(_VALID_NA_MODES)}")
-    parser.add_argument("--mode_prot", type=str, default="ResidueBasedModel",
+    parser.add_argument("--mode_prot",   type=str, default="ResidueBasedModel",
                         help=(
                             "Coarse-grained representation to use (optional, default=ResidueBasedModel). "
                             "CalphaBasedModel: CA-trace (atom names should be 'CA'). "
@@ -247,69 +251,18 @@ def _add_common_na_args(parser: argparse.ArgumentParser) -> None:
                             "PRIMO: PRIMO model. "
                             "Short aliases such as CA, RES, BB, MC are also accepted."
                         ))
-    parser.add_argument("--weights", type=str, default=None,
+    parser.add_argument("--weights",     type=str, default=None,
                         help="Weights directory (default: ~/.ribocg2all/weights or $RIBOCG2ALL_WEIGHTS)")
     parser.add_argument("--mode_disorder", action="store_true", default=False,
                         help="Disorder mode for nucleic acids (default: False). "
                              "When enabled, each chain is processed independently instead of being "
-                             "concatenated into a single sequence.")
+                             "concatenated into a single sequence. "
+                             "Same-length chains are batched in one forward pass; "
+                             "chains of different lengths are processed one at a time.")
     parser.add_argument("--minimize", action="store_true", dest="minimize",
                         default=False,
                         help="Run CHARMM energy minimisation after backmapping (default: disabled). "
                              "Steps: 500 (disorder) / 100 (complex) / 100 (simple protein or NA).")
-
-
-def get_parameter():
-    import sys
-
-    # ── Sub-command: ribocg2all mrc <input> <mrc> <output> [opts] ────────────
-    if len(sys.argv) > 1 and sys.argv[1] == "mrc":
-        parser = argparse.ArgumentParser(
-            prog="ribocg2all mrc",
-            description=(
-                "CryoEM density-guided backmapping. "
-                "Refines Martini bead positions with gradient descent on the MRC map "
-                "before all-atom reconstruction."
-            ),
-        )
-        parser.add_argument("input",  help="Input CG PDB file")
-        parser.add_argument("mrc",    help="CryoEM density map (.mrc), or a directory of .mrc files "
-                                             "when input is a directory — paired with each PDB by "
-                                             "matching filename stem (e.g. 3JCA.pdb <-> 3JCA.mrc)")
-        parser.add_argument("output", help="Output directory")
-        _add_common_na_args(parser)
-        parser.add_argument("--n_steps",    type=int,   default=200,
-                            help="MRC gradient-descent steps (default: 50)")
-        parser.add_argument("--lr",         type=float, default=0.01,
-                            help="Adam learning rate in Å/step (default: 0.005)")
-        parser.add_argument("--lambda_reg", type=float, default=0.5,
-                            help="Regularisation weight keeping beads near initial positions "
-                                 "(default: 10.0)")
-        args = parser.parse_args(sys.argv[2:])
-        return {
-            "input":         args.input,
-            "output":        args.output,
-            "mode_na":       args.mode_na,
-            "mode_prot":     args.mode_prot,
-            "weights":       args.weights,
-            "mode_disorder": args.mode_disorder,
-            "minimize":      args.minimize,
-            "mrc":           args.mrc,
-            "mrc_n_steps":   args.n_steps,
-            "mrc_lr":        args.lr,
-            "mrc_lambda_reg": args.lambda_reg,
-        }
-
-    # ── Default mode: ribocg2all --input ... --output_path ... ───────────────
-    parser = argparse.ArgumentParser(
-        description=(
-            "Back-mapping from Coarse-Grained to All-Atom (Nucleic acid / Protein / Complex). "
-            "For cryo-EM density-guided backmapping use: ribocg2all mrc --help"
-        )
-    )
-    parser.add_argument("--input",       type=str, required=True,  help="Input CG PDB file or directory")
-    parser.add_argument("--output_path", type=str, required=True,  help="Output directory path")
-    _add_common_na_args(parser)
 
     args = parser.parse_args()
     return {
@@ -320,10 +273,6 @@ def get_parameter():
         "weights":       args.weights,
         "mode_disorder": args.mode_disorder,
         "minimize":      args.minimize,
-        "mrc":           None,
-        "mrc_n_steps":   200,
-        "mrc_lr":        0.01,
-        "mrc_lambda_reg": 0.5,
     }
 
 
@@ -335,10 +284,6 @@ def run_backmapping(
     weights: str | None = None,
     mode_disorder: bool = False,
     minimize: bool = False,
-    mrc: str | None = None,
-    mrc_n_steps: int = 200,
-    mrc_lr: float = 0.01,
-    mrc_lambda_reg: float = 0.5,
 ) -> None:
     """Back-map a coarse-grained PDB (or directory of PDBs) to all-atom.
 
@@ -363,19 +308,14 @@ def run_backmapping(
         ``~/.ribocg2all/weights`` or the ``$RIBOCG2ALL_WEIGHTS`` env var.
     mode_disorder:
         When *True*, each NA chain is processed independently instead of being
-        concatenated into one long sequence.  Default: *False*.
+        concatenated into one long sequence.  Same-length chains are batched in
+        a single forward pass; chains of different lengths are processed one at
+        a time.  Default: *False*.
     minimize:
-        When *True*, run CHARMM energy minimisation (PSF mode) on the merged
-        all-atom output using the bundled ``par_all36_na.prm`` /
-        ``par_all36_prot.prm`` parameter files.  Default: *False*.
-    mrc:
-        Optional path to a cryo-EM density map (``.mrc``).  When provided,
-        Martini bead positions produced by all2martini are refined by
-        gradient descent to fit the density before all-atom reconstruction.
-        Has no effect when ``mode_na == "martini"``.
-    mrc_n_steps, mrc_lr, mrc_lambda_reg:
-        Gradient-descent hyperparameters for the MRC refinement step. Only
-        used when ``mrc`` is provided.
+        When *True* (default), run CHARMM energy minimisation (PSF mode,
+        500 L-BFGS steps) on the merged all-atom output using the bundled
+        ``par_all36_na.prm`` / ``par_all36_prot.prm`` parameter files.
+        Pass *False* or ``--no-minimize`` to skip.
 
     Examples
     --------
@@ -383,8 +323,7 @@ def run_backmapping(
     >>> run_backmapping("input.pdb", "output/")
     >>> run_backmapping("input.pdb", "output/", mode_na="com", mode_prot="CA")
     >>> run_backmapping("input.pdb", "output/", mode_disorder=True)
-    >>> run_backmapping("input.pdb", "output/", minimize=True)
-    >>> run_backmapping("input.pdb", "output/", mrc="density.mrc")
+    >>> run_backmapping("input.pdb", "output/", minimize=False)
     """
     input_name  = input
     output_name = output
@@ -415,8 +354,6 @@ def run_backmapping(
     print(f"Prot mode:  {mode_prot}")
     print(f"Device:     {device}")
     print(f"Weights:    {weights_dir}")
-    if mrc is not None:
-        print(f"MRC map:    {mrc}  (n_steps={mrc_n_steps}, lr={mrc_lr}, lambda_reg={mrc_lambda_reg})")
     print("=" * 30)
 
     if ".pdb" in input_name:
@@ -424,16 +361,6 @@ def run_backmapping(
     else:
         input_name_path = get_absolute_file_paths_listdir(input_name)
         input_name_path = [i for i in input_name_path if ".pdb" in i]
-
-    # ── Batch MRC mode: mrc points to a directory → pair each PDB with the
-    # MRC file that shares its filename stem (e.g. 3JCA.pdb <-> 3JCA.mrc). ──
-    mrc_dir_map: dict[str, str] | None = None
-    if mrc is not None and os.path.isdir(mrc):
-        mrc_dir_map = {}
-        for fn in os.listdir(mrc):
-            if fn.lower().endswith(".mrc"):
-                mrc_dir_map[Path(fn).stem] = os.path.join(mrc, fn)
-        print(f"MRC batch mode: {len(mrc_dir_map)} density map(s) found in {mrc}")
 
     if output_name[-1] != "/":
         output_name += "/"
@@ -468,18 +395,6 @@ def run_backmapping(
             # Auto-detect whether the file contains protein, NA, or both
             protein_segs, na_segs = _detect_segments(input_path)
 
-            if mrc_dir_map is not None:
-                mrc_for_file = mrc_dir_map.get(stem)
-                if mrc_for_file is None:
-                    print(f"  Warning: no matching .mrc for '{stem}' in {mrc} — skipping MRC refinement for this file.")
-            else:
-                mrc_for_file = mrc
-
-            _mrc_kw = dict(
-                mrc_path=mrc_for_file, mrc_n_steps=mrc_n_steps,
-                mrc_lr=mrc_lr, mrc_lambda_reg=mrc_lambda_reg,
-            )
-
             if protein_segs:
                 _run_complex(
                     input_path, output_final,
@@ -488,22 +403,17 @@ def run_backmapping(
                     device,
                     weights_dir=weights_dir,
                     mode_disorder=mode_disorder,
-                    **_mrc_kw,
                 )
             else:
                 if mode_disorder:
                     _run_na_disorder(
                         input_path, output_final,
                         mode_na, model_martini2aa, model_all2martini,
-                        device=device,
-                        **_mrc_kw,
                     )
                 else:
                     _run_na_only(
                         input_path, output_final, output_cg,
                         mode_na, model_martini2aa, model_all2martini,
-                        device=device,
-                        **_mrc_kw,
                     )
 
             # ── Post-processing: energy minimisation ─────────────────────────
@@ -523,25 +433,16 @@ def run_backmapping(
     print("=" * 30)
 
 
-def _run_na_only(input_path, output_path, output_cg, mode_na, model_martini2aa, model_all2martini,
-                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu"):
+def _run_na_only(input_path, output_path, output_cg, mode_na, model_martini2aa, model_all2martini):
     """Run ribocg2all pipeline on a pure RNA/DNA input."""
     if mode_na != "martini":
         martini_info, _ = model_all2martini.inference(input_path, output_cg, batch=1)
-        if mrc_path is not None:
-            from .cg_mrc_refine import refine_martini_with_mrc
-            martini_info = refine_martini_with_mrc(
-                martini_info, mrc_path,
-                n_steps=mrc_n_steps, lr=mrc_lr, lambda_reg=mrc_lambda_reg,
-                device=device,
-            )
         model_martini2aa.inference_from_martini(martini_info, output_path)
     else:
         model_martini2aa.inference_from_file(input_path, output_path)
 
 
-def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_all2martini,
-                     mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu"):
+def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_all2martini):
     """Disorder mode: process each NA chain independently, one at a time."""
     parts: list[str] = []
     # PDB chain ID is 1 char; cycle A-Z for >26 chains.
@@ -642,13 +543,6 @@ def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_a
 
             if mode_na != "martini":
                 martini_info, _ = model_all2martini.inference(c_in, c_cg, batch=1)
-                if mrc_path is not None:
-                    from .cg_mrc_refine import refine_martini_with_mrc
-                    martini_info = refine_martini_with_mrc(
-                        martini_info, mrc_path,
-                        n_steps=mrc_n_steps, lr=mrc_lr, lambda_reg=mrc_lambda_reg,
-                        device=device,
-                    )
                 model_martini2aa.inference_from_martini(martini_info, c_out)
             else:
                 model_martini2aa.inference_from_file(c_in, c_out)
@@ -669,9 +563,7 @@ def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_a
             print(f"  Merged {len(parts)} chains → {output_path}")
 
 
-def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, model_all2martini, device,
-                 weights_dir=None, mode_disorder=False,
-                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5):
+def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, model_all2martini, device, weights_dir=None, mode_disorder=False):
     """Run ribocg2all (NA) + cg2all (protein) and merge outputs."""
     # Classify atoms by residue name using a numpy boolean mask.
     # Avoid select_atoms("resname X Y Z …") because MDAnalysis selection
@@ -708,20 +600,14 @@ def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, 
             na_output = os.path.join(tmpdir, "na_output.pdb")
             na_cg     = os.path.join(tmpdir, "na_cg.pdb")
             try:
-                _mrc_kw = dict(
-                    mrc_path=mrc_path, mrc_n_steps=mrc_n_steps,
-                    mrc_lr=mrc_lr, mrc_lambda_reg=mrc_lambda_reg, device=device,
-                )
                 if mode_disorder:
                     # Pass the original CG PDB (which has SEGID R000/R001/... in
                     # cols 73-76) so _run_na_disorder can split chains by SEGID.
                     # na_input was written by _write_atoms_pdb which strips SEGID,
                     # causing all chains to collapse to col-22 = 'X'.
-                    _run_na_disorder(input_path, na_output, mode_na, model_martini2aa, model_all2martini,
-                                     **_mrc_kw)
+                    _run_na_disorder(input_path, na_output, mode_na, model_martini2aa, model_all2martini)
                 else:
-                    _run_na_only(na_input, na_output, na_cg, mode_na, model_martini2aa, model_all2martini,
-                                 **_mrc_kw)
+                    _run_na_only(na_input, na_output, na_cg, mode_na, model_martini2aa, model_all2martini)
                 if os.path.exists(na_output):
                     na_result = na_output
                 else:
@@ -900,10 +786,6 @@ def main():
         weights=args["weights"],
         mode_disorder=args["mode_disorder"],
         minimize=args["minimize"],
-        mrc=args["mrc"],
-        mrc_n_steps=args["mrc_n_steps"],
-        mrc_lr=args["mrc_lr"],
-        mrc_lambda_reg=args["mrc_lambda_reg"],
     )
 
 
