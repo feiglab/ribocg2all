@@ -273,7 +273,9 @@ def get_parameter():
             ),
         )
         parser.add_argument("input",  help="Input CG PDB file")
-        parser.add_argument("mrc",    help="CryoEM density map (.mrc)")
+        parser.add_argument("mrc",    help="CryoEM density map (.mrc), or a directory of .mrc files "
+                                             "when input is a directory — paired with each PDB by "
+                                             "matching filename stem (e.g. 3JCA.pdb <-> 3JCA.mrc)")
         parser.add_argument("output", help="Output directory")
         _add_common_na_args(parser)
         parser.add_argument("--n_steps",    type=int,   default=200,
@@ -423,6 +425,16 @@ def run_backmapping(
         input_name_path = get_absolute_file_paths_listdir(input_name)
         input_name_path = [i for i in input_name_path if ".pdb" in i]
 
+    # ── Batch MRC mode: mrc points to a directory → pair each PDB with the
+    # MRC file that shares its filename stem (e.g. 3JCA.pdb <-> 3JCA.mrc). ──
+    mrc_dir_map: dict[str, str] | None = None
+    if mrc is not None and os.path.isdir(mrc):
+        mrc_dir_map = {}
+        for fn in os.listdir(mrc):
+            if fn.lower().endswith(".mrc"):
+                mrc_dir_map[Path(fn).stem] = os.path.join(mrc, fn)
+        print(f"MRC batch mode: {len(mrc_dir_map)} density map(s) found in {mrc}")
+
     if output_name[-1] != "/":
         output_name += "/"
     os.makedirs(output_name, exist_ok=True)
@@ -456,8 +468,15 @@ def run_backmapping(
             # Auto-detect whether the file contains protein, NA, or both
             protein_segs, na_segs = _detect_segments(input_path)
 
+            if mrc_dir_map is not None:
+                mrc_for_file = mrc_dir_map.get(stem)
+                if mrc_for_file is None:
+                    print(f"  Warning: no matching .mrc for '{stem}' in {mrc} — skipping MRC refinement for this file.")
+            else:
+                mrc_for_file = mrc
+
             _mrc_kw = dict(
-                mrc_path=mrc, mrc_n_steps=mrc_n_steps,
+                mrc_path=mrc_for_file, mrc_n_steps=mrc_n_steps,
                 mrc_lr=mrc_lr, mrc_lambda_reg=mrc_lambda_reg,
             )
 
