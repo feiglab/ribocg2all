@@ -128,9 +128,9 @@ def _load_mrc(mrc_path: str, device: str = "cpu"):
 def refine_martini_with_mrc(
     martini_info: dict,
     mrc_path: str,
-    n_steps: int = 50,
-    lr: float = 0.005,
-    lambda_reg: float = 10.0,
+    n_steps: int = 200,
+    lr: float = 0.01,
+    lambda_reg: float = 0.5,
     device: str = "cpu",
 ) -> dict:
     """Refine Martini CG bead positions to better fit a cryo-EM density map.
@@ -150,12 +150,12 @@ def refine_martini_with_mrc(
     mrc_path : str
         Path to the cryo-EM density map (.mrc).
     n_steps : int
-        Gradient-descent steps.  Default 50.
+        Gradient-descent steps.  Default 200.
     lr : float
-        Adam learning rate in Å / step.  Default 0.005.
+        Adam learning rate in Å / step.  Default 0.01.
     lambda_reg : float
         Regularisation weight (higher = beads stay closer to initial positions).
-        Default 10.0.
+        Default 0.5.
     device : str
         Torch device (``"cpu"``, ``"cuda"``, ``"mps"``).
 

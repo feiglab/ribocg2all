@@ -276,11 +276,11 @@ def get_parameter():
         parser.add_argument("mrc",    help="CryoEM density map (.mrc)")
         parser.add_argument("output", help="Output directory")
         _add_common_na_args(parser)
-        parser.add_argument("--n_steps",    type=int,   default=50,
+        parser.add_argument("--n_steps",    type=int,   default=200,
                             help="MRC gradient-descent steps (default: 50)")
-        parser.add_argument("--lr",         type=float, default=0.005,
+        parser.add_argument("--lr",         type=float, default=0.01,
                             help="Adam learning rate in Å/step (default: 0.005)")
-        parser.add_argument("--lambda_reg", type=float, default=10.0,
+        parser.add_argument("--lambda_reg", type=float, default=0.5,
                             help="Regularisation weight keeping beads near initial positions "
                                  "(default: 10.0)")
         args = parser.parse_args(sys.argv[2:])
@@ -319,9 +319,9 @@ def get_parameter():
         "mode_disorder": args.mode_disorder,
         "minimize":      args.minimize,
         "mrc":           None,
-        "mrc_n_steps":   50,
-        "mrc_lr":        0.005,
-        "mrc_lambda_reg": 10.0,
+        "mrc_n_steps":   200,
+        "mrc_lr":        0.01,
+        "mrc_lambda_reg": 0.5,
     }
 
 
@@ -334,9 +334,9 @@ def run_backmapping(
     mode_disorder: bool = False,
     minimize: bool = False,
     mrc: str | None = None,
-    mrc_n_steps: int = 50,
-    mrc_lr: float = 0.005,
-    mrc_lambda_reg: float = 10.0,
+    mrc_n_steps: int = 200,
+    mrc_lr: float = 0.01,
+    mrc_lambda_reg: float = 0.5,
 ) -> None:
     """Back-map a coarse-grained PDB (or directory of PDBs) to all-atom.
 
@@ -505,7 +505,7 @@ def run_backmapping(
 
 
 def _run_na_only(input_path, output_path, output_cg, mode_na, model_martini2aa, model_all2martini,
-                 mrc_path=None, mrc_n_steps=50, mrc_lr=0.005, mrc_lambda_reg=10.0, device="cpu"):
+                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu"):
     """Run ribocg2all pipeline on a pure RNA/DNA input."""
     if mode_na != "martini":
         martini_info, _ = model_all2martini.inference(input_path, output_cg, batch=1)
@@ -522,7 +522,7 @@ def _run_na_only(input_path, output_path, output_cg, mode_na, model_martini2aa, 
 
 
 def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_all2martini,
-                     mrc_path=None, mrc_n_steps=50, mrc_lr=0.005, mrc_lambda_reg=10.0, device="cpu"):
+                     mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu"):
     """Disorder mode: process each NA chain independently, one at a time."""
     parts: list[str] = []
     # PDB chain ID is 1 char; cycle A-Z for >26 chains.
@@ -652,7 +652,7 @@ def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_a
 
 def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, model_all2martini, device,
                  weights_dir=None, mode_disorder=False,
-                 mrc_path=None, mrc_n_steps=50, mrc_lr=0.005, mrc_lambda_reg=10.0):
+                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5):
     """Run ribocg2all (NA) + cg2all (protein) and merge outputs."""
     # Classify atoms by residue name using a numpy boolean mask.
     # Avoid select_atoms("resname X Y Z …") because MDAnalysis selection
