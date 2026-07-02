@@ -279,23 +279,12 @@ def get_parameter():
         parser.add_argument("output", help="Output directory")
         _add_common_na_args(parser)
         parser.add_argument("--n_steps",    type=int,   default=200,
-                            help="[post-hoc mode] MRC gradient-descent steps (default: 200)")
+                            help="MRC gradient-descent steps (default: 50)")
         parser.add_argument("--lr",         type=float, default=0.01,
-                            help="[post-hoc mode] Adam learning rate in Å/step (default: 0.01)")
+                            help="Adam learning rate in Å/step (default: 0.005)")
         parser.add_argument("--lambda_reg", type=float, default=0.5,
-                            help="[post-hoc mode] Regularisation weight keeping beads near initial "
-                                 "positions (default: 0.5)")
-        parser.add_argument("--in_loop_guidance", action="store_true", default=False,
-                            help="Inject density guidance into the last --guidance_steps of "
-                                 "all2martini's flow-matching sampler, instead of refining bead "
-                                 "positions after generation finishes (post-hoc, default). "
-                                 "Ignored when --mode_na martini.")
-        parser.add_argument("--guidance_steps", type=int, default=20,
-                            help="[in-loop mode] Number of final flow-matching steps to guide "
-                                 "(default: 20)")
-        parser.add_argument("--guidance_scale", type=float, default=0.05,
-                            help="[in-loop mode] Å moved per guided step, along the density "
-                                 "gradient's unit direction (default: 0.05)")
+                            help="Regularisation weight keeping beads near initial positions "
+                                 "(default: 10.0)")
         args = parser.parse_args(sys.argv[2:])
         return {
             "input":         args.input,
@@ -309,9 +298,6 @@ def get_parameter():
             "mrc_n_steps":   args.n_steps,
             "mrc_lr":        args.lr,
             "mrc_lambda_reg": args.lambda_reg,
-            "mrc_in_loop":       args.in_loop_guidance,
-            "mrc_guidance_steps": args.guidance_steps,
-            "mrc_guidance_scale": args.guidance_scale,
         }
 
     # ── Default mode: ribocg2all --input ... --output_path ... ───────────────
@@ -338,9 +324,6 @@ def get_parameter():
         "mrc_n_steps":   200,
         "mrc_lr":        0.01,
         "mrc_lambda_reg": 0.5,
-        "mrc_in_loop":       False,
-        "mrc_guidance_steps": 20,
-        "mrc_guidance_scale": 0.05,
     }
 
 
@@ -356,9 +339,6 @@ def run_backmapping(
     mrc_n_steps: int = 200,
     mrc_lr: float = 0.01,
     mrc_lambda_reg: float = 0.5,
-    mrc_in_loop: bool = False,
-    mrc_guidance_steps: int = 20,
-    mrc_guidance_scale: float = 0.05,
 ) -> None:
     """Back-map a coarse-grained PDB (or directory of PDBs) to all-atom.
 
@@ -389,23 +369,13 @@ def run_backmapping(
         all-atom output using the bundled ``par_all36_na.prm`` /
         ``par_all36_prot.prm`` parameter files.  Default: *False*.
     mrc:
-        Optional path to a cryo-EM density map (``.mrc``), or a directory of
-        ``.mrc`` files (paired with each input PDB by matching filename stem)
-        when ``input`` is also a directory.  When provided, Martini bead
-        positions are guided toward the density.  Has no effect when
-        ``mode_na == "martini"``.
+        Optional path to a cryo-EM density map (``.mrc``).  When provided,
+        Martini bead positions produced by all2martini are refined by
+        gradient descent to fit the density before all-atom reconstruction.
+        Has no effect when ``mode_na == "martini"``.
     mrc_n_steps, mrc_lr, mrc_lambda_reg:
-        Post-hoc mode (default, ``mrc_in_loop=False``): Adam gradient-descent
-        hyperparameters applied to the *finished* Martini bead positions
-        after all2martini generation completes.
-    mrc_in_loop:
-        When *True*, inject density guidance into the last
-        ``mrc_guidance_steps`` steps of all2martini's own flow-matching
-        sampler instead of refining the finished bead positions afterward.
-    mrc_guidance_steps, mrc_guidance_scale:
-        In-loop mode (``mrc_in_loop=True``) hyperparameters: number of final
-        flow-matching steps to guide, and the per-step nudge size in Å along
-        the density gradient's unit direction.
+        Gradient-descent hyperparameters for the MRC refinement step. Only
+        used when ``mrc`` is provided.
 
     Examples
     --------
@@ -446,11 +416,7 @@ def run_backmapping(
     print(f"Device:     {device}")
     print(f"Weights:    {weights_dir}")
     if mrc is not None:
-        if mrc_in_loop:
-            print(f"MRC map:    {mrc}  (in-loop guidance: guidance_steps={mrc_guidance_steps}, "
-                  f"guidance_scale={mrc_guidance_scale})")
-        else:
-            print(f"MRC map:    {mrc}  (post-hoc: n_steps={mrc_n_steps}, lr={mrc_lr}, lambda_reg={mrc_lambda_reg})")
+        print(f"MRC map:    {mrc}  (n_steps={mrc_n_steps}, lr={mrc_lr}, lambda_reg={mrc_lambda_reg})")
     print("=" * 30)
 
     if ".pdb" in input_name:
@@ -512,9 +478,6 @@ def run_backmapping(
             _mrc_kw = dict(
                 mrc_path=mrc_for_file, mrc_n_steps=mrc_n_steps,
                 mrc_lr=mrc_lr, mrc_lambda_reg=mrc_lambda_reg,
-                mrc_in_loop=mrc_in_loop,
-                mrc_guidance_steps=mrc_guidance_steps,
-                mrc_guidance_scale=mrc_guidance_scale,
             )
 
             if protein_segs:
@@ -561,32 +524,24 @@ def run_backmapping(
 
 
 def _run_na_only(input_path, output_path, output_cg, mode_na, model_martini2aa, model_all2martini,
-                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu",
-                 mrc_in_loop=False, mrc_guidance_steps=20, mrc_guidance_scale=0.05):
+                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu"):
     """Run ribocg2all pipeline on a pure RNA/DNA input."""
     if mode_na != "martini":
-        if mrc_path is not None and mrc_in_loop:
-            martini_info, _ = model_all2martini.inference_with_mrc_guidance(
-                input_path, output_cg, mrc_path,
-                guidance_steps=mrc_guidance_steps, guidance_scale=mrc_guidance_scale,
+        martini_info, _ = model_all2martini.inference(input_path, output_cg, batch=1)
+        if mrc_path is not None:
+            from .cg_mrc_refine import refine_martini_with_mrc
+            martini_info = refine_martini_with_mrc(
+                martini_info, mrc_path,
+                n_steps=mrc_n_steps, lr=mrc_lr, lambda_reg=mrc_lambda_reg,
+                device=device,
             )
-        else:
-            martini_info, _ = model_all2martini.inference(input_path, output_cg, batch=1)
-            if mrc_path is not None:
-                from .cg_mrc_refine import refine_martini_with_mrc
-                martini_info = refine_martini_with_mrc(
-                    martini_info, mrc_path,
-                    n_steps=mrc_n_steps, lr=mrc_lr, lambda_reg=mrc_lambda_reg,
-                    device=device,
-                )
         model_martini2aa.inference_from_martini(martini_info, output_path)
     else:
         model_martini2aa.inference_from_file(input_path, output_path)
 
 
 def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_all2martini,
-                     mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu",
-                     mrc_in_loop=False, mrc_guidance_steps=20, mrc_guidance_scale=0.05):
+                     mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5, device="cpu"):
     """Disorder mode: process each NA chain independently, one at a time."""
     parts: list[str] = []
     # PDB chain ID is 1 char; cycle A-Z for >26 chains.
@@ -686,20 +641,14 @@ def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_a
             print(f"    Chain {i} (letter={letter}): {len(atoms)} atoms")
 
             if mode_na != "martini":
-                if mrc_path is not None and mrc_in_loop:
-                    martini_info, _ = model_all2martini.inference_with_mrc_guidance(
-                        c_in, c_cg, mrc_path,
-                        guidance_steps=mrc_guidance_steps, guidance_scale=mrc_guidance_scale,
+                martini_info, _ = model_all2martini.inference(c_in, c_cg, batch=1)
+                if mrc_path is not None:
+                    from .cg_mrc_refine import refine_martini_with_mrc
+                    martini_info = refine_martini_with_mrc(
+                        martini_info, mrc_path,
+                        n_steps=mrc_n_steps, lr=mrc_lr, lambda_reg=mrc_lambda_reg,
+                        device=device,
                     )
-                else:
-                    martini_info, _ = model_all2martini.inference(c_in, c_cg, batch=1)
-                    if mrc_path is not None:
-                        from .cg_mrc_refine import refine_martini_with_mrc
-                        martini_info = refine_martini_with_mrc(
-                            martini_info, mrc_path,
-                            n_steps=mrc_n_steps, lr=mrc_lr, lambda_reg=mrc_lambda_reg,
-                            device=device,
-                        )
                 model_martini2aa.inference_from_martini(martini_info, c_out)
             else:
                 model_martini2aa.inference_from_file(c_in, c_out)
@@ -722,8 +671,7 @@ def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_a
 
 def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, model_all2martini, device,
                  weights_dir=None, mode_disorder=False,
-                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5,
-                 mrc_in_loop=False, mrc_guidance_steps=20, mrc_guidance_scale=0.05):
+                 mrc_path=None, mrc_n_steps=200, mrc_lr=0.01, mrc_lambda_reg=0.5):
     """Run ribocg2all (NA) + cg2all (protein) and merge outputs."""
     # Classify atoms by residue name using a numpy boolean mask.
     # Avoid select_atoms("resname X Y Z …") because MDAnalysis selection
@@ -763,9 +711,6 @@ def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, 
                 _mrc_kw = dict(
                     mrc_path=mrc_path, mrc_n_steps=mrc_n_steps,
                     mrc_lr=mrc_lr, mrc_lambda_reg=mrc_lambda_reg, device=device,
-                    mrc_in_loop=mrc_in_loop,
-                    mrc_guidance_steps=mrc_guidance_steps,
-                    mrc_guidance_scale=mrc_guidance_scale,
                 )
                 if mode_disorder:
                     # Pass the original CG PDB (which has SEGID R000/R001/... in
@@ -959,9 +904,6 @@ def main():
         mrc_n_steps=args["mrc_n_steps"],
         mrc_lr=args["mrc_lr"],
         mrc_lambda_reg=args["mrc_lambda_reg"],
-        mrc_in_loop=args["mrc_in_loop"],
-        mrc_guidance_steps=args["mrc_guidance_steps"],
-        mrc_guidance_scale=args["mrc_guidance_scale"],
     )
 
 
