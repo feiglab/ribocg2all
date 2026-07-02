@@ -94,11 +94,29 @@ class cg2martini:
         self.mapping_style = mapping_style
         self.NA_type = NA_type
 
+    @staticmethod
+    def _detect_na_type(filename: str) -> str:
+        """Return 'DNA' if any 2-char D-prefix residue (DA/DC/DG/DT) is found, else 'RNA'."""
+        try:
+            with open(filename) as f:
+                for line in f:
+                    if line.startswith(("ATOM  ", "HETATM")):
+                        rn = line[17:20].strip()
+                        if len(rn) == 2 and rn[0] == "D" and rn[1].isalpha():
+                            return "DNA"
+        except Exception:
+            pass
+        return "RNA"
+
     def inference(self, filename: str, output: str, n_steps=100, batch=1, temperature: float = 0.003):
         start_time = time.time()
         filename = fix_duplicate_resids(filename)
+        # Auto-detect DNA vs RNA per file so that DA/DC/DG are not silently
+        # converted to A/C/G when the model was initialized with NA_type="RNA".
+        na_type = self._detect_na_type(filename) if self.NA_type == "RNA" else self.NA_type
+        print(f"[all2martini] file={filename}  detected na_type={na_type}")
         time_steps = torch.linspace(0, 1.0, n_steps + 1).to(self.device)
-        j = NucleotideDatasetPredictionCGFM(filename, self.mapping_style, self.NA_type)
+        j = NucleotideDatasetPredictionCGFM(filename, self.mapping_style, na_type)
         data = j.__getitem__()
         mask_list = data["mask_list"]
         mask_list_valid = torch.where(mask_list == 1)[0]

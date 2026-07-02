@@ -33,6 +33,68 @@ _NA_RESNAMES_ALL = frozenset({
     "DA",  "DG",  "DC",  "DT",           # PDB DNA
 })
 
+_RNA_CHARMM_MAP = {"ADE": "  A", "GUA": "  G", "CYT": "  C", "URA": "  U"}
+_DNA_CHARMM_MAP = {"ADE": " DA", "GUA": " DG", "CYT": " DC", "THY": " DT"}
+
+
+def _rename_charmm_resnames_in_pdb(pdb_path: str, ref_pdb: str = "") -> None:
+    """Rename CHARMM topology resnames (ADE/GUA/CYT/URA/THY) to standard PDB names.
+
+    THY only appears in DNA topology, so its presence in the output file is
+    the definitive indicator.  ref_pdb is checked first (standard DA/DC/DG/DT
+    names); if that fails, the output file itself is scanned for THY.
+    """
+    is_dna = False
+    # Primary: check ref_pdb for standard DNA names
+    if ref_pdb and ref_pdb != pdb_path:
+        try:
+            with open(ref_pdb) as f:
+                for line in f:
+                    if line.startswith(("ATOM  ", "HETATM")):
+                        rn = line[17:20].strip()
+                        if rn in ("DA", "DG", "DC", "DT"):
+                            is_dna = True
+                            break
+        except Exception:
+            pass
+
+    # Scan output for definitive DNA markers (CHARMM "THY" or standard PDB "DT"/"DA"/…)
+    # Use strip() so " DT" and "DT " both match.  THY only exists in DNA topology.
+    if not is_dna:
+        try:
+            with open(pdb_path) as f:
+                for line in f:
+                    if line.startswith(("ATOM  ", "HETATM")):
+                        rn = line[17:20].strip()
+                        if rn in ("THY", "DT", "DA", "DG", "DC"):
+                            is_dna = True
+                            break
+        except Exception:
+            pass
+
+    from collections import Counter as _Counter
+    # DNA/RNA hybrid: DNA residues use DNA map; URA (RNA uridine) → "  U"
+    name_map = {**_DNA_CHARMM_MAP, "URA": "  U"} if is_dna else _RNA_CHARMM_MAP
+    lines = []
+    try:
+        with open(pdb_path) as f:
+            raw = f.readlines()
+        rn_counts = _Counter(
+            line[17:20] for line in raw if line.startswith(("ATOM  ", "HETATM"))
+        )
+        print(f"[minimize rename] pdb={pdb_path}  ref={ref_pdb}  is_dna={is_dna}  resnames_in_file={dict(rn_counts)}")
+        for line in raw:
+            if line.startswith(("ATOM  ", "HETATM")):
+                rn = line[17:20]
+                if rn in name_map:
+                    line = line[:17] + name_map[rn] + line[20:]
+            lines.append(line)
+        with open(pdb_path, "w") as f:
+            f.writelines(lines)
+    except Exception:
+        import traceback as _tb; print("[minimize rename] EXCEPTION:", _tb.format_exc())
+
+
 # ---------------------------------------------------------------------------
 # I/O helpers
 # ---------------------------------------------------------------------------
@@ -92,16 +154,48 @@ def _generate_psf(input_pdb: str, psf_out: str, pdb_out: str | None = None) -> N
     file_stem = os.path.splitext(input_pdb)[0]
     has_protein = False
 
+    def _unique_segid(orig: str, used: set) -> str:
+        """Return a psfgen-safe segment ID (≤4 chars, uppercase) not in `used`."""
+        candidate = (orig[:4] if orig else "S").upper()
+        if candidate not in used:
+            return candidate
+        base = candidate[0]
+        n = 1
+        while True:
+            candidate = f"{base}{n:03d}"
+            if candidate not in used:
+                return candidate
+            n += 1
+
     u = mda.Universe(input_pdb)
     try:
+        used_segids: set[str] = set()
         for seg in u.segments:
-            segid = seg.segid
+            segid = _unique_segid(seg.segid, used_segids)
+            used_segids.add(segid)
             resnames = set(seg.residues.resnames)
             is_na = bool(resnames) and resnames.issubset(_NA_RESNAMES_ALL)
 
+            # Write tmp PDB directly from seg.atoms so that:
+            #  (a) only this segment's atoms are written (select_atoms("segid X")
+            #      grabs ALL segments sharing the same name when cycling A-Z for
+            #      >26 disorder chains produces duplicates);
+            #  (b) columns are strictly aligned (mda.Writer can produce 3-char
+            #      atom-name fields that shift coordinate columns by 1);
+            #  (c) SEGID (cols 73-76) equals our unique `segid` so psfgen
+            #      read_coords can match atoms even when chain letter (col 22)
+            #      cycles and repeats across chains.
             tmp_pdb = f"{file_stem}_{segid}_psftmp.pdb"
-            with mda.Writer(tmp_pdb) as w:
-                w.write(u.select_atoms(f"segid {segid}"))
+            chain_ch = segid[0].upper()
+            with open(tmp_pdb, "w") as fout:
+                for i, atom in enumerate(seg.atoms):
+                    x, y, z = atom.position
+                    fout.write(
+                        f"ATOM  {i+1:5d} {atom.name:<4s} {atom.resname:>3s} "
+                        f"{chain_ch:1s}{int(atom.resid):4d}    "
+                        f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00      {segid:<4s}\n"
+                    )
+                fout.write("END\n")
 
             if is_na:
                 is_dna = bool(resnames & {"THY", "DA", "DG", "DC", "DT"})
@@ -335,6 +429,9 @@ def _run_psf_minimization(
     Path(output_pdb).parent.mkdir(parents=True, exist_ok=True)
     with open(output_pdb, "w") as f:
         app.PDBFile.writeFile(psf.topology, state.getPositions(), f)
+    # app.PDBFile.writeFile uses CHARMM topology names (ADE/GUA/CYT/THY/URA).
+    # Rename them back to standard PDB names (A/G/C/U for RNA, DA/DG/DC/DT for DNA).
+    _rename_charmm_resnames_in_pdb(output_pdb, input_pdb)
     print(f"  Saved → {output_pdb}")
 
 

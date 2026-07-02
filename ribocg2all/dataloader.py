@@ -1653,16 +1653,24 @@ class NucleotideDatasetPredictionCGFM(Dataset):
                     _ri = CG_data.get('resindices')
                     _group_seg = [_ri[i] for i in indices_seg] if _ri is not None else resid_segid
 
+                    # unique group ids preserving insertion order (needed by both branches below)
+                    uni_group = list(dict.fromkeys(_group_seg))
+
                     #
                     # build input (get from CG model - BB1, BB2, BB3)
-                    bb_index = get_first_three_indices_flat_list(_group_seg)
                     if self.mode in ['martini', 'pc4pn']:
+                        bb_index = get_first_three_indices_flat_list(_group_seg)
                         resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
                     else:
-                        resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
+                        # com/p/c4p/c3p: 1 bead per residue — get_first_three_indices_flat_list
+                        # requires ≥3 beads per group and returns nothing for single-bead groups.
+                        # Use first occurrence per group instead.
+                        _first_occ = {}
+                        for _idx, _g in enumerate(_group_seg):
+                            if _g not in _first_occ:
+                                _first_occ[_g] = _idx
+                        resname_key = [self.NA_table[resname_segid[_first_occ[g]]] for g in uni_group]
 
-                    # unique group ids preserving insertion order
-                    uni_group = list(dict.fromkeys(_group_seg))
                     # corresponding resids for PDB output (may still be non-unique)
                     _group_to_resid = {}
                     for _g, _r in zip(_group_seg, resid_segid):

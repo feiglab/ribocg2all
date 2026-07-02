@@ -20,6 +20,40 @@ from .dataloader import cg_format_training
 from Bio import PDB
 
 
+_RNA_CHARMM_MAP = {"ADE": "  A", "GUA": "  G", "CYT": "  C", "URA": "  U"}
+_DNA_CHARMM_MAP = {"ADE": " DA", "GUA": " DG", "CYT": " DC", "THY": " DT"}
+
+
+def _rename_charmm_resnames(pdb_path: str, is_dna: bool) -> None:
+    """Rename CHARMM topology resnames in a PDB to standard PDB resnames.
+
+    psfgen writes ADE/GUA/CYT/URA/THY (topology names); this converts them
+    to A/G/C/U (RNA) or DA/DG/DC/DT (DNA) in the resName field (cols 17-20).
+    """
+    # DNA/RNA hybrid: DNA residues use DNA map; URA (RNA uridine) → "  U"
+    name_map = {**_DNA_CHARMM_MAP, "URA": "  U"} if is_dna else _RNA_CHARMM_MAP
+    lines = []
+    try:
+        with open(pdb_path) as f:
+            raw = f.readlines()
+        from collections import Counter
+        rn_counts = Counter(
+            line[17:20] for line in raw if line.startswith(("ATOM  ", "HETATM"))
+        )
+        print(f"[martini2aa rename] is_dna={is_dna}  resnames_in_file={dict(rn_counts)}")
+        for line in raw:
+            if line.startswith(("ATOM  ", "HETATM")):
+                rn = line[17:20]
+                if rn in name_map:
+                    line = line[:17] + name_map[rn] + line[20:]
+            lines.append(line)
+        with open(pdb_path, "w") as f:
+            f.writelines(lines)
+    except Exception:
+        import traceback as _tb
+        print("[martini2aa rename] EXCEPTION:", _tb.format_exc())
+
+
 @contextlib.contextmanager
 def _silence_fd():
     """Redirect C-level stdout/stderr to /dev/null (suppresses C extension prints)."""
@@ -122,6 +156,11 @@ def filling_atom(pdb_file, mode=None):
             gen.regenerate_dihedrals()
             gen.guess_coords()
             gen.write_pdb(filename=file_name + ".pdb")
+
+        # psfgen writes CHARMM topology residue names (ADE/GUA/CYT/URA/THY).
+        # Rename them back to standard PDB names so downstream tools see the
+        # correct residue names (DA/DG/DC/DT for DNA, A/G/C/U for RNA).
+        _rename_charmm_resnames(file_name + ".pdb", is_dna)
 
     except Exception:
         print(traceback.format_exc())

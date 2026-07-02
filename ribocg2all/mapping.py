@@ -727,6 +727,13 @@ def pc4pn_mapping(path, mode = "train", NA_type = "RNA", output_path = ""):
                 atoms = res.atoms.select_atoms("name N9")
                 if len(atoms) == 0:
                     atoms = res.atoms.select_atoms("name N1")
+                if len(atoms) == 0:
+                    atoms = res.atoms.select_atoms("name N")
+                if len(atoms) == 0:
+                    raise ValueError(
+                        f"pc4pn_mapping: residue {resname} (resid {resid}) "
+                        f"has no N9, N1, or N atom."
+                    )
                 atoms_name = atoms.names
                 atoms_coord = atoms.positions
                 names.append(atoms_name[0])
