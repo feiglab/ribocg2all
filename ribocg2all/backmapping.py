@@ -140,6 +140,14 @@ def _write_segments(pdb_path: str, segids: list[str], out_path: str,
         u.trajectory.close()
 
 
+# Bare single-letter NA codes that are ambiguous between DNA and RNA.  Some
+# upstream CG/backbone-prediction tools write the first (5') nucleotide of a
+# DNA chain using these bare codes instead of the DNA-specific D-prefixed form
+# (e.g. "A" instead of "DA"), even though every other residue in the same
+# chain correctly uses "DA"/"DG"/"DC"/"DT".
+_BARE_TO_D_RESNAME = {"A": " DA", "G": " DG", "C": " DC", "T": " DT"}
+
+
 def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
     """Overwrite resnames in output_pdb using the original input PDB as ground truth.
 
@@ -147,8 +155,17 @@ def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
     input), then replaces the resname field (cols 18-20, [17:20]) in every
     ATOM/HETATM line of output_pdb where the key matches.  Coordinates and all
     other fields are left untouched.
+
+    Chain-level DNA consistency check: if a chain's residues are majority
+    D-prefixed (DA/DG/DC/DT), any residue in that same chain that still
+    carries a bare code (A/G/C/T — missing the D prefix, a common quirk for
+    the chain's first nucleotide in some upstream tools) is promoted to the
+    D-prefixed form before being applied, rather than blindly propagating the
+    inconsistent bare name.
     """
     ref_map: dict[tuple[str, str], str] = {}
+    chain_dna_votes: dict[str, int] = {}
+    chain_na_votes: dict[str, int] = {}
     try:
         with open(ref_pdb) as f:
             for line in f:
@@ -159,11 +176,28 @@ def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
                     key = (chain, resid)
                     if key not in ref_map:
                         ref_map[key] = resname_raw
+                        rn = resname_raw.strip()
+                        if rn in _NA_RESNAMES:
+                            chain_na_votes[chain] = chain_na_votes.get(chain, 0) + 1
+                            if len(rn) == 2 and rn[0] == "D":
+                                chain_dna_votes[chain] = chain_dna_votes.get(chain, 0) + 1
     except Exception:
         return
 
     if not ref_map:
         return
+
+    dna_chains = {
+        chain for chain, total in chain_na_votes.items()
+        if chain_dna_votes.get(chain, 0) / total > 0.5
+    }
+    if dna_chains:
+        for key, resname_raw in list(ref_map.items()):
+            chain, _ = key
+            if chain in dna_chains:
+                rn = resname_raw.strip()
+                if rn in _BARE_TO_D_RESNAME:
+                    ref_map[key] = _BARE_TO_D_RESNAME[rn]
 
     lines = []
     changed = 0
