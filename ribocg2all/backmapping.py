@@ -151,56 +151,62 @@ _BARE_TO_D_RESNAME = {"A": " DA", "G": " DG", "C": " DC", "T": " DT"}
 def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
     """Overwrite resnames in output_pdb using the original input PDB as ground truth.
 
-    Builds a (chain, resid) → resname map from ref_pdb (the original all-atom
-    input), then replaces the resname field (cols 18-20, [17:20]) in every
-    ATOM/HETATM line of output_pdb where the key matches.  Coordinates and all
-    other fields are left untouched.
+    Matches residues by their **position within each chain** (1st, 2nd, 3rd, …
+    residue encountered in file order) rather than by literal resid *value*.
+    psfgen's PSF-building step (inside minimize.py's ``_generate_psf``) can
+    renumber a segment's residues (e.g. an input starting at resid 2 comes out
+    starting at resid 1), which silently breaks resid-value matching — most
+    positions still look "correct" by coincidence when a run of consecutive
+    residues shares the same base, but boundary residues (most visibly the
+    first residue of a chain, which then has no matching resid at all) come
+    out wrong.  Position-based matching is invariant to any such renumbering
+    as long as residue *count and order* per chain are preserved, which
+    backmapping always guarantees.
 
     Chain-level DNA consistency check: if a chain's residues are majority
     D-prefixed (DA/DG/DC/DT), any residue in that same chain that still
-    carries a bare code (A/G/C/T — missing the D prefix, a common quirk for
-    the chain's first nucleotide in some upstream tools) is promoted to the
+    carries a bare code (A/G/C/T — missing the D prefix, e.g. from OpenMM's
+    own PDB writer collapsing ambiguous CHARMM names) is promoted to the
     D-prefixed form before being applied, rather than blindly propagating the
     inconsistent bare name.
     """
-    ref_map: dict[tuple[str, str], str] = {}
-    chain_dna_votes: dict[str, int] = {}
-    chain_na_votes: dict[str, int] = {}
+    ref_chain_resnames: dict[str, list[str]] = {}
+    seen_ref: set[tuple[str, str]] = set()
     try:
         with open(ref_pdb) as f:
             for line in f:
                 if line.startswith(("ATOM  ", "HETATM")):
                     chain = line[21]
                     resid = line[22:26].strip()
-                    resname_raw = line[17:20]
                     key = (chain, resid)
-                    if key not in ref_map:
-                        ref_map[key] = resname_raw
-                        rn = resname_raw.strip()
-                        if rn in _NA_RESNAMES:
-                            chain_na_votes[chain] = chain_na_votes.get(chain, 0) + 1
-                            if len(rn) == 2 and rn[0] == "D":
-                                chain_dna_votes[chain] = chain_dna_votes.get(chain, 0) + 1
+                    if key not in seen_ref:
+                        seen_ref.add(key)
+                        ref_chain_resnames.setdefault(chain, []).append(line[17:20])
     except Exception:
         return
 
-    if not ref_map:
+    if not ref_chain_resnames:
         return
 
-    dna_chains = {
-        chain for chain, total in chain_na_votes.items()
-        if chain_dna_votes.get(chain, 0) / total > 0.5
-    }
-    if dna_chains:
-        for key, resname_raw in list(ref_map.items()):
-            chain, _ = key
-            if chain in dna_chains:
-                rn = resname_raw.strip()
-                if rn in _BARE_TO_D_RESNAME:
-                    ref_map[key] = _BARE_TO_D_RESNAME[rn]
+    # Chain-level DNA-majority promotion of bare (missing-D) codes.
+    for chain, resnames in ref_chain_resnames.items():
+        na_total = 0
+        dna_count = 0
+        for resname_raw in resnames:
+            rn = resname_raw.strip()
+            if rn in _NA_RESNAMES:
+                na_total += 1
+                if len(rn) == 2 and rn[0] == "D":
+                    dna_count += 1
+        if na_total and dna_count / na_total > 0.5:
+            ref_chain_resnames[chain] = [
+                _BARE_TO_D_RESNAME.get(rn.strip(), rn) for rn in resnames
+            ]
 
     lines = []
     changed = 0
+    chain_pos: dict[str, int] = {}
+    seen_out: set[tuple[str, str]] = set()
     try:
         with open(output_pdb) as f:
             for line in f:
@@ -208,9 +214,16 @@ def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
                     chain = line[21]
                     resid = line[22:26].strip()
                     key = (chain, resid)
-                    if key in ref_map and line[17:20] != ref_map[key]:
-                        line = line[:17] + ref_map[key] + line[20:]
-                        changed += 1
+                    if key not in seen_out:
+                        seen_out.add(key)
+                        chain_pos[chain] = chain_pos.get(chain, -1) + 1
+                    ref_list = ref_chain_resnames.get(chain)
+                    pos = chain_pos.get(chain, 0)
+                    if ref_list is not None and pos < len(ref_list):
+                        new_resname = ref_list[pos]
+                        if line[17:20] != new_resname:
+                            line = line[:17] + new_resname + line[20:]
+                            changed += 1
                 lines.append(line)
         with open(output_pdb, "w") as f:
             f.writelines(lines)

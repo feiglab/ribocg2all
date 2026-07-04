@@ -34,7 +34,18 @@ _NA_RESNAMES_ALL = frozenset({
 })
 
 _RNA_CHARMM_MAP = {"ADE": "  A", "GUA": "  G", "CYT": "  C", "URA": "  U"}
-_DNA_CHARMM_MAP = {"ADE": " DA", "GUA": " DG", "CYT": " DC", "THY": " DT"}
+# Includes both the raw CHARMM topology names (ADE/GUA/CYT/THY) AND their
+# already-bare PDB-RNA-style forms ("  A"/"  G"/"  C").  OpenMM's own
+# app.PDBFile.writeFile() resolves ambiguous CHARMM residue names (ADE/GUA/CYT
+# — valid in both RNA and DNA topology) to their RNA-style short form on its
+# own, before this rename ever runs; only the unambiguous "THY" (DNA-only)
+# survives OpenMM's writer unchanged.  Without these extra keys, a DNA
+# segment's G/A/C residues silently stay in RNA-style bare form after
+# minimisation even though is_dna is correctly detected.
+_DNA_CHARMM_MAP = {
+    "ADE": " DA", "GUA": " DG", "CYT": " DC", "THY": " DT",
+    "  A": " DA", "  G": " DG", "  C": " DC",
+}
 
 
 def _rename_charmm_resnames_in_pdb(pdb_path: str, ref_pdb: str = "") -> None:
