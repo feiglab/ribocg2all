@@ -248,8 +248,13 @@ def _generate_psf(input_pdb: str, psf_out: str, pdb_out: str | None = None) -> N
             for segid, tmp_pdb, seg_type, dna_resids in seg_info:
                 gen.add_segment(segid=segid, pdbfile=tmp_pdb)
                 if seg_type == "na" and dna_resids:
-                    for resid in dna_resids:
-                        gen.patch(patchname="DEO5", targets=[(segid, resid)])
+                    # DEO5 on the 5'-terminal residue, DEOX on internal residues
+                    # (DEOX additionally switches P→P2 for the CHARMM 2011 DNA
+                    # zeta update; DEO5 does not).  dna_resids follows segment
+                    # order, so the first entry is the 5' end.
+                    gen.patch(patchname="DEO5", targets=[(segid, dna_resids[0])])
+                    for resid in dna_resids[1:]:
+                        gen.patch(patchname="DEOX", targets=[(segid, resid)])
                 gen.read_coords(segid=segid, filename=tmp_pdb)
 
             gen.regenerate_angles()

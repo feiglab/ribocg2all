@@ -25,10 +25,14 @@ _PARAM_FILES = [
 ]
 
 
-# Residue names recognised as nucleic acids
+# Residue names recognised as nucleic acids.
+# Bare "T" is included so a thymine written without the DNA "D" prefix is still
+# recognised as NA (it is promoted to "DT" via _BARE_TO_D_RESNAME); without it
+# such a residue would be dropped by _detect_chains / mis-classified as protein
+# by the complex mask.
 _NA_RESNAMES = {
     "DG", "DC", "DT", "DA",
-    "A", "U", "C", "G",
+    "A", "U", "C", "G", "T",
     "GUA", "ADE", "CYT", "URA", "THY",
 }
 
@@ -203,28 +207,52 @@ def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
                 _BARE_TO_D_RESNAME.get(rn.strip(), rn) for rn in resnames
             ]
 
+    try:
+        with open(output_pdb) as f:
+            raw_lines = f.readlines()
+    except Exception:
+        return
+
+    # First pass: count residues per output chain so we can require an exact
+    # per-chain length match before applying corrections.  In disorder mode the
+    # output chain letters are reassigned A,B,C… by index and no longer line up
+    # with the input's col-22 letters; matching a mismatched chain by position
+    # would corrupt resnames (e.g. writing input chain 'A' names onto a
+    # different output chain that merely happens to share the letter).  When the
+    # lengths differ we skip that chain entirely and defer to the resnames the
+    # model / psfgen / minimisation already produced, which are DNA/RNA-correct.
+    out_chain_count: dict[str, int] = {}
+    seen_count: set[tuple[str, str]] = set()
+    for line in raw_lines:
+        if line.startswith(("ATOM  ", "HETATM")):
+            key = (line[21], line[22:26].strip())
+            if key not in seen_count:
+                seen_count.add(key)
+                out_chain_count[line[21]] = out_chain_count.get(line[21], 0) + 1
+
     lines = []
     changed = 0
     chain_pos: dict[str, int] = {}
     seen_out: set[tuple[str, str]] = set()
     try:
-        with open(output_pdb) as f:
-            for line in f:
-                if line.startswith(("ATOM  ", "HETATM")):
-                    chain = line[21]
-                    resid = line[22:26].strip()
-                    key = (chain, resid)
-                    if key not in seen_out:
-                        seen_out.add(key)
-                        chain_pos[chain] = chain_pos.get(chain, -1) + 1
-                    ref_list = ref_chain_resnames.get(chain)
-                    pos = chain_pos.get(chain, 0)
-                    if ref_list is not None and pos < len(ref_list):
-                        new_resname = ref_list[pos]
-                        if line[17:20] != new_resname:
-                            line = line[:17] + new_resname + line[20:]
-                            changed += 1
-                lines.append(line)
+        for line in raw_lines:
+            if line.startswith(("ATOM  ", "HETATM")):
+                chain = line[21]
+                resid = line[22:26].strip()
+                key = (chain, resid)
+                if key not in seen_out:
+                    seen_out.add(key)
+                    chain_pos[chain] = chain_pos.get(chain, -1) + 1
+                ref_list = ref_chain_resnames.get(chain)
+                pos = chain_pos.get(chain, 0)
+                if (ref_list is not None
+                        and len(ref_list) == out_chain_count.get(chain)
+                        and pos < len(ref_list)):
+                    new_resname = ref_list[pos]
+                    if line[17:20] != new_resname:
+                        line = line[:17] + new_resname + line[20:]
+                        changed += 1
+            lines.append(line)
         with open(output_pdb, "w") as f:
             f.writelines(lines)
         if changed:
@@ -304,8 +332,7 @@ def get_parameter():
                         help="Disorder mode for nucleic acids (default: False). "
                              "When enabled, each chain is processed independently instead of being "
                              "concatenated into a single sequence. "
-                             "Same-length chains are batched in one forward pass; "
-                             "chains of different lengths are processed one at a time.")
+                             "Chains are processed one at a time.")
     parser.add_argument("--minimize", action="store_true", dest="minimize",
                         default=False,
                         help="Run CHARMM energy minimisation after backmapping (default: disabled). "
@@ -355,9 +382,8 @@ def run_backmapping(
         ``~/.ribocg2all/weights`` or the ``$RIBOCG2ALL_WEIGHTS`` env var.
     mode_disorder:
         When *True*, each NA chain is processed independently instead of being
-        concatenated into one long sequence.  Same-length chains are batched in
-        a single forward pass; chains of different lengths are processed one at
-        a time.  Default: *False*.
+        concatenated into one long sequence.  Chains are processed one at a
+        time.  Default: *False*.
     minimize:
         When *True* (default), run CHARMM energy minimisation (PSF mode,
         500 L-BFGS steps) on the merged all-atom output using the bundled

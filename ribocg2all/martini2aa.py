@@ -22,16 +22,22 @@ from Bio import PDB
 
 _RNA_CHARMM_MAP = {"ADE": "  A", "GUA": "  G", "CYT": "  C", "URA": "  U"}
 _DNA_CHARMM_MAP = {"ADE": " DA", "GUA": " DG", "CYT": " DC", "THY": " DT"}
+# Applied to DNA segments: DNA base names plus URA→U (an RNA uridine that
+# somehow lands in a DNA segment is still renamed to its own RNA name).
+_DNA_CHARMM_MAP_FULL = {**_DNA_CHARMM_MAP, "URA": "  U"}
 
 
-def _rename_charmm_resnames(pdb_path: str, is_dna: bool) -> None:
+def _rename_charmm_resnames(pdb_path: str, dna_segids: "set[str]") -> None:
     """Rename CHARMM topology resnames in a PDB to standard PDB resnames.
 
     psfgen writes ADE/GUA/CYT/URA/THY (topology names); this converts them
     to A/G/C/U (RNA) or DA/DG/DC/DT (DNA) in the resName field (cols 17-20).
+
+    The DNA-vs-RNA decision is made **per segment** (via ``dna_segids``, the
+    set of SEGIDs — cols 73-76 — that were built as DNA) rather than once for
+    the whole file.  This keeps a DNA+RNA hybrid correct: RNA residues in an
+    RNA segment stay A/G/C/U instead of being globally relabelled DA/DG/DC.
     """
-    # DNA/RNA hybrid: DNA residues use DNA map; URA (RNA uridine) → "  U"
-    name_map = {**_DNA_CHARMM_MAP, "URA": "  U"} if is_dna else _RNA_CHARMM_MAP
     lines = []
     try:
         with open(pdb_path) as f:
@@ -40,9 +46,11 @@ def _rename_charmm_resnames(pdb_path: str, is_dna: bool) -> None:
         rn_counts = Counter(
             line[17:20] for line in raw if line.startswith(("ATOM  ", "HETATM"))
         )
-        print(f"[martini2aa rename] is_dna={is_dna}  resnames_in_file={dict(rn_counts)}")
+        print(f"[martini2aa rename] dna_segids={sorted(dna_segids)}  resnames_in_file={dict(rn_counts)}")
         for line in raw:
             if line.startswith(("ATOM  ", "HETATM")):
+                segid = line[72:76].strip() if len(line) > 72 else ""
+                name_map = _DNA_CHARMM_MAP_FULL if segid in dna_segids else _RNA_CHARMM_MAP
                 rn = line[17:20]
                 if rn in name_map:
                     line = line[:17] + name_map[rn] + line[20:]
@@ -80,8 +88,8 @@ def _silence_fd():
         os.close(devnull)
 
 
-def _detect_na_type(u: "mda.Universe") -> str:
-    """Infer 'DNA' or 'RNA' from residue names in an MDAnalysis Universe.
+def _na_type_from_resnames(resnames) -> str:
+    """Infer 'DNA' or 'RNA' from a collection of residue names.
 
     Standard PDB naming convention:
       DNA residues carry a 'D' prefix  → DA, DT, DC, DG
@@ -89,10 +97,14 @@ def _detect_na_type(u: "mda.Universe") -> str:
 
     Any 'D'-prefixed nucleotide name is sufficient to classify as DNA.
     """
-    resnames = set(u.residues.resnames)
     if any(name.startswith("D") and len(name) == 2 for name in resnames):
         return "DNA"
     return "RNA"
+
+
+def _detect_na_type(u: "mda.Universe") -> str:
+    """Infer 'DNA' or 'RNA' from residue names in an MDAnalysis Universe."""
+    return _na_type_from_resnames(set(u.residues.resnames))
 
 
 def filling_atom(pdb_file, mode=None):
@@ -104,7 +116,9 @@ def filling_atom(pdb_file, mode=None):
         Path to the input PDB file (backbone-only output from the model).
     mode:
         ``"RNA"``, ``"DNA"``, or *None*.  When *None* the nucleic-acid type is
-        detected automatically from the residue names present in the file.
+        detected automatically **per segment** from its residue names, so a
+        DNA+RNA hybrid keeps each strand's correct chemistry.  When ``"RNA"``
+        or ``"DNA"`` is given it is forced on every segment.
     """
     gen = None
     u = None
@@ -115,10 +129,15 @@ def filling_atom(pdb_file, mode=None):
         u = mda.Universe(pdb_file)
         file_name = pdb_file.split(".pdb")[0]
 
-        # Auto-detect DNA/RNA when mode is not supplied
-        if mode is None:
-            mode = _detect_na_type(u)
-        is_dna = (mode == "DNA")
+        # Decide DNA/RNA per segment (auto) or force it from an explicit mode.
+        seg_is_dna = {}
+        for seg in u.segments:
+            if mode is None:
+                seg_is_dna[seg.segid] = (
+                    _na_type_from_resnames(set(seg.residues.resnames)) == "DNA"
+                )
+            else:
+                seg_is_dna[seg.segid] = (mode == "DNA")
 
         # Prepare per-segment tmp PDB files (MDAnalysis writes before psfgen)
         for seg in u.segments:
@@ -147,9 +166,17 @@ def filling_atom(pdb_file, mode=None):
                 [seg.segid for seg in u.segments], tmp_files
             ):
                 gen.add_segment(segid=segid, pdbfile=tmp_pdb)
-                if is_dna:
-                    for res in u.select_atoms(f"segid {segid}").residues:
-                        gen.patch(patchname="DEO5", targets=[(segid, str(res.resid))])
+                if seg_is_dna[segid]:
+                    # Deoxyribose patches: DEO5 on the 5'-terminal residue,
+                    # DEOX on all internal residues (DEOX also switches P→P2 for
+                    # the CHARMM 2011 DNA zeta update — DEO5 does not).  Residue
+                    # order follows the segment PDB, so the first is the 5' end.
+                    resids = [str(res.resid)
+                              for res in u.select_atoms(f"segid {segid}").residues]
+                    if resids:
+                        gen.patch(patchname="DEO5", targets=[(segid, resids[0])])
+                        for resid in resids[1:]:
+                            gen.patch(patchname="DEOX", targets=[(segid, resid)])
                 gen.read_coords(segid=segid, filename=tmp_pdb)
 
             gen.regenerate_angles()
@@ -160,7 +187,8 @@ def filling_atom(pdb_file, mode=None):
         # psfgen writes CHARMM topology residue names (ADE/GUA/CYT/URA/THY).
         # Rename them back to standard PDB names so downstream tools see the
         # correct residue names (DA/DG/DC/DT for DNA, A/G/C/U for RNA).
-        _rename_charmm_resnames(file_name + ".pdb", is_dna)
+        dna_segids = {s for s, isd in seg_is_dna.items() if isd}
+        _rename_charmm_resnames(file_name + ".pdb", dna_segids)
 
     except Exception:
         print(traceback.format_exc())
