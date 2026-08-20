@@ -123,5 +123,3 @@ If you use ribocg2all in your research, please cite:
   note    = {Department of Biochemistry and Molecular Biology, Michigan State University, East Lansing, Michigan 48824, United States of America},
 }
 ```
-
-Correspondence: Michael Feig (mfeiglab@gmail.com)
