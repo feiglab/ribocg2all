@@ -23,6 +23,7 @@ from .mapping import (
     p_mapping,
     o3p_mapping,
     c3p_mapping,
+    custom_mapping,
     cg_parser_format,
 )
 import gc
@@ -290,29 +291,31 @@ class NucleotideDataset(Dataset):
 #
 # load nucleotide dataset (tensor)
 class NucleotideDataset_tensor(Dataset):
-    def __init__(self, 
-                 path: str, 
-                 mode: str, 
+    def __init__(self,
+                 path: str,
+                 mode: str,
                  NA_type: str,
-                 num_embed: int = 8, 
-                 embed_dim: int = 10, 
-                 embed_mode: str = "embed"):
+                 num_embed: int = 8,
+                 embed_dim: int = 10,
+                 embed_mode: str = "embed",
+                 custom_atom_name: str = None):
         # setup seed for embedding (cpu)
         seed = 22
         torch.manual_seed(seed)
         random.seed(seed)
         np.random.seed(seed)
-        
+
         # setup seed for embedding (cuda)
         if torch.cuda.is_available():
             torch.cuda.manual_seed(seed)
             torch.cuda.manual_seed_all(seed)
             torch.backends.cudnn.deterministic = True
             torch.backends.cudnn.benchmark = False
-        
+
         self.path = path
         self.mode = mode
         self.NA_type = NA_type
+        self.custom_atom_name = custom_atom_name
         self.NA_table = {"A":0, "C":1, "G":2, "U":3, "DA":4, "DC":5, "DG":6, "DT":7}
         self.embed_model = EmbeddingModule(num_embed, embed_dim, embed_mode)
         self.node_scale, self.node_vector, self.bb_feature, self.output_a, self.martini_structure, self.mask_list, self.coords, self.coords_3p = self.dataset_parser()
@@ -368,8 +371,11 @@ class NucleotideDataset_tensor(Dataset):
 
         # with open('pdb_filter.json', 'r', encoding='utf-8') as f:
         #     pdb_filter = json.load(f)
-        with open('before_rna.txt', 'r') as f:
-            pdb_list = [f"{line.strip()}.pdb" for line in f if line.strip()]
+        if os.path.exists('before_rna.txt'):
+            with open('before_rna.txt', 'r') as f:
+                pdb_list = [f"{line.strip()}.pdb" for line in f if line.strip()]
+        else:
+            pdb_list = []
 
         # open file
         for i in all_file_list:
@@ -423,6 +429,9 @@ class NucleotideDataset_tensor(Dataset):
                     CG_data_ = martini_mapping(i, NA_type=self.NA_type)
                 elif self.mode == "spn3":
                     CG_data = spn3_mapping(i,NA_type=self.NA_type)
+                    CG_data_ = martini_mapping(i, NA_type=self.NA_type)
+                elif self.mode == "custom":
+                    CG_data = custom_mapping(i, NA_type=self.NA_type, atom_name=self.custom_atom_name)
                     CG_data_ = martini_mapping(i, NA_type=self.NA_type)
 
                 # total properties

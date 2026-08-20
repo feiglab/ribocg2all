@@ -76,7 +76,40 @@ run_backmapping(
     minimize=False,            # CHARMM energy minimisation
 )
 ```
-4. You also can run cookbook.ipynb.
+## Custom Training
+Train a flow-matching model on your own PDB data with a custom single-bead-per-residue CG mapping. The CG bead position is picked directly from the all-atom structure by atom name (e.g. `C4'`, `P`, `C1'`, `N9`) via `trainer_custom.py`.
+
+```bash
+python trainer_custom.py --pdb-dir /path/to/pdbs --atom-name "C4'" --tag my_custom_run
+```
+
+All arguments:
+```
+--pdb-dir PDB_DIR       (required) Directory of all-atom PDB files to train on
+--atom-name ATOM_NAME   (required) Atom name (MDAnalysis 'name' selection) picked per
+                        residue as the CG bead position, e.g. "C4'", "P", "C1'"
+--na-type {RNA,DNA}     Nucleic acid type (default: RNA)
+--tag TAG               Label used for checkpoint filenames: best_<tag>.pth / last_<tag>.pth
+                        (default: custom)
+--epochs EPOCHS         Number of training epochs (default: 5)
+--lr LR                 Learning rate (default: 1e-4)
+--batch-repeat N        Number of random rotations per sample per step (default: 4)
+--max-len N             Sequence length threshold for contiguous cropping (default: 1024)
+--num-workers N         DataLoader worker processes (default: 0)
+--device DEVICE         cuda / cpu (default: cuda)
+--save-dir DIR          Checkpoint output directory (default: ./fm_weights_custom)
+--resume PATH           Path to a .pth checkpoint to resume training from
+--time-sampling {lognormal,uniform}
+                        Time-step sampling distribution (default: lognormal)
+--val-steps N           Euler integration steps for validation sampling (default: 100)
+--grad-accum N          Gradient accumulation steps (default: 1)
+--amp                   Enable automatic mixed precision (fp16) training
+```
+
+Notes:
+- `--pdb-dir` must contain the PDB files directly (not recursively in subfolders).
+- Every residue must contain an atom literally named `--atom-name`; a PDB where a residue is missing that atom is skipped (with a printed warning), not fatal to the whole run.
+- The dataset is split automatically 90% / 10% into train/valid (fixed seed) — no manual splitting or source-ratio weighting needed.
 
 ## Citing
 ```json
