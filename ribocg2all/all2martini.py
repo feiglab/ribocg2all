@@ -7,7 +7,7 @@ from scipy.spatial.distance import cdist
 import traceback
 warnings.filterwarnings("ignore")
 
-from .models import DiT_FM
+from .models import DiT_FM, convert_legacy_attn_state_dict
 from .dataloader import NucleotideDatasetPredictionCGFM
 from .mapping import fix_duplicate_resids
 
@@ -80,13 +80,14 @@ class cg2martini:
         NA_type: str = "RNA",
         device: str = "cuda",
     ):
-        if mapping_style == "pc4pn":
+        if mapping_style in ("pc4pn", "spn3"):
             model = DiT_FM(coord_dim=30)
         else:
             model = DiT_FM()
         model.to(device)
         ckpt = torch.load(model_path, map_location=device)
         state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+        state_dict = convert_legacy_attn_state_dict(state_dict)
         model.load_state_dict(state_dict)
         model.eval()
         self.model = model
@@ -122,7 +123,7 @@ class cg2martini:
         mask_list_valid = torch.where(mask_list == 1)[0]
         com_pos_valid = data["ref_pos"].to(self.device)
         com_pos_valid_norm = com_pos_valid - torch.mean(com_pos_valid, dim=0)
-        if self.mapping_style == "pc4pn":
+        if self.mapping_style in ("pc4pn", "spn3"):
             com_pos_valid_3p = data["ref_pos_3p"].to(self.device)
             com_pos_valid_3p_norm = com_pos_valid_3p - torch.mean(com_pos_valid, dim=0)
         resname_valid = data["ref_res"]
@@ -137,7 +138,7 @@ class cg2martini:
 
         with torch.no_grad():
             for i in range(n_steps):
-                if self.mapping_style == "pc4pn":
+                if self.mapping_style in ("pc4pn", "spn3"):
                     x = self.model.step(
                         torch.cat([com_pos_valid_3p_norm.unsqueeze(0).repeat(batch, 1, 1, 1), x], dim=2),
                         time_steps[i],

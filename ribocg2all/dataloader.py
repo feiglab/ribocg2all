@@ -19,12 +19,14 @@ from .mapping import (
     com_mapping,
     c4p_mapping,
     pc4pn_mapping,
+    spn3_mapping,
     p_mapping,
     o3p_mapping,
     c3p_mapping,
     cg_parser_format,
 )
 import gc
+import multiprocessing as mp
 from openmm.app import PDBFile
 import random
 import numpy as np
@@ -105,7 +107,10 @@ class NucleotideDataset(Dataset):
                 elif self.mode == "pc4pn":
                     CG_data = pc4pn_mapping(i,NA_type=self.NA_type)
                     CG_data_ = martini_mapping(i, NA_type=self.NA_type)
-                
+                elif self.mode == "spn3":
+                    CG_data = spn3_mapping(i,NA_type=self.NA_type)
+                    CG_data_ = martini_mapping(i, NA_type=self.NA_type)
+
                 # total properties
                 embed_vector_list = []
                 bond_scale_list = []
@@ -125,10 +130,10 @@ class NucleotideDataset(Dataset):
                     pos_segid = np.array([CG_data['coords'][i] for i in indices_seg])
                     resname_segid = [CG_data['resname'][i] for i in indices_seg]
                     resid_segid = [CG_data['resids'][i] for i in indices_seg]
-                    
+
                     #
                     # build input (get from CG model - BB1, BB2, BB3)
-                    if self.mode in ['martini', 'pc4pn']:
+                    if self.mode in ['martini', 'pc4pn', 'spn3']:
                         bb_index = get_first_three_indices_flat_list(resid_segid)
                         resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
                     else:
@@ -325,7 +330,7 @@ class NucleotideDataset_tensor(Dataset):
                 "martini_structure": self.martini_structure[idx],
                 "mask_list": self.mask_list[idx],
             }
-        elif self.mode == "pc4pn":
+        elif self.mode in ("pc4pn", "spn3"):
             return {
                 "node_scale": self.node_scale[idx],
                 "node_vector": self.node_vector[idx],
@@ -416,7 +421,10 @@ class NucleotideDataset_tensor(Dataset):
                 elif self.mode == "pc4pn":
                     CG_data = pc4pn_mapping(i,NA_type=self.NA_type)
                     CG_data_ = martini_mapping(i, NA_type=self.NA_type)
-                
+                elif self.mode == "spn3":
+                    CG_data = spn3_mapping(i,NA_type=self.NA_type)
+                    CG_data_ = martini_mapping(i, NA_type=self.NA_type)
+
                 # total properties
                 embed_vector_list = []
                 bond_scale_list = []
@@ -437,10 +445,10 @@ class NucleotideDataset_tensor(Dataset):
                     pos_segid = np.array([CG_data['coords'][i] for i in indices_seg])
                     resname_segid = [CG_data['resname'][i] for i in indices_seg]
                     resid_segid = [CG_data['resids'][i] for i in indices_seg]
-                    
+
                     #
                     # build input (get from CG model - BB1, BB2, BB3)
-                    if self.mode in ['martini', 'pc4pn']:
+                    if self.mode in ['martini', 'pc4pn', 'spn3']:
                         bb_index = get_first_three_indices_flat_list(resid_segid)
                         resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
                     else:
@@ -460,7 +468,7 @@ class NucleotideDataset_tensor(Dataset):
                         indices = [i for i, v in enumerate(resid_segid) if v == ci_]
                         coord_key.append(np.mean(pos_segid[indices], axis = 0))
                     #
-                    if self.mode == "pc4pn":
+                    if self.mode in ("pc4pn", "spn3"):
                         for ci_ in uni_resid:
                             indices = [i for i, v in enumerate(resid_segid) if v == ci_]
                             coord_key_3p.append(pos_segid[indices])
@@ -586,7 +594,7 @@ class NucleotideDataset_tensor(Dataset):
                 total_martini_structure.append(martini_structure)
                 total_mask_list.append(mask_tensor)
 
-                if self.mode == "pc4pn":
+                if self.mode in ("pc4pn", "spn3"):
                     total_coords_3p.append(torch.from_numpy(np.array(coord_key_3p)))
 
                 #
@@ -598,11 +606,399 @@ class NucleotideDataset_tensor(Dataset):
 
             gc.collect()
 
-        if self.mode == "martini":   
+        if self.mode == "martini":
             #return torch.cat(total_node_scale, dim=0), torch.cat(total_node_vector, dim=0), torch.cat(total_bb_feature, dim=0), torch.cat(total_output_a, dim=0), torch.cat(total_martini_structure, dim=0), torch.cat(total_mask_list, dim=0)
             return total_node_scale, total_node_vector, total_bb_feature, total_output_a, total_martini_structure, total_mask_list, [], []
         else:
             #return torch.cat(total_node_scale, dim=0), torch.cat(total_node_vector, dim=0), torch.tensor([]), torch.cat(total_output_a, dim=0), torch.cat(total_martini_structure, dim=0), torch.cat(total_mask_list, dim=0)
+            return total_node_scale, total_node_vector, [], total_output_a, total_martini_structure, total_mask_list, total_coords, total_coords_3p
+#
+
+
+# ---------------------------------------------------------------------------
+# Worker (multiprocessing) version of NucleotideDataset_tensor.
+#
+# The parsing of every PDB file is completely independent, so it can be spread
+# across worker processes. To keep the produced data order *identical* to the
+# serial NucleotideDataset_tensor, results are gathered with Pool.imap (which
+# preserves input order) over the file list in its original order, and skipped
+# files simply return None and are dropped while keeping the surviving order.
+# ---------------------------------------------------------------------------
+
+# Per-worker global state, populated once per worker by _nds_worker_init.
+_NDS_WORKER = {}
+
+
+def _nds_worker_init(mode, NA_type, num_embed, embed_dim, embed_mode, pdb_list):
+    """Pool initializer: rebuild the seeded embedding model inside each worker.
+
+    The exact same seed (22) and construction order as NucleotideDataset_tensor
+    is used, so the EmbeddingModule weights are bit-identical to the serial run.
+    """
+    seed = 22
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    # avoid CPU thread oversubscription when many workers run in parallel
+    torch.set_num_threads(1)
+
+    _NDS_WORKER["mode"] = mode
+    _NDS_WORKER["NA_type"] = NA_type
+    _NDS_WORKER["NA_table"] = {"A": 0, "C": 1, "G": 2, "U": 3,
+                               "DA": 4, "DC": 5, "DG": 6, "DT": 7}
+    _NDS_WORKER["embed_model"] = EmbeddingModule(num_embed, embed_dim, embed_mode)
+    _NDS_WORKER["pdb_list"] = pdb_list
+
+
+def _nds_process_one_file(i):
+    """Process a single PDB file.
+
+    Returns a dict with the same tensors that NucleotideDataset_tensor appends
+    to its total_* lists, or None if the file should be skipped (mirrors every
+    `continue`/exception branch of the serial parser).
+    """
+    mode = _NDS_WORKER["mode"]
+    NA_type = _NDS_WORKER["NA_type"]
+    NA_table = _NDS_WORKER["NA_table"]
+    embed_model = _NDS_WORKER["embed_model"]
+    pdb_list = _NDS_WORKER["pdb_list"]
+
+    if "molprobity" in i:
+        return None
+    print(i.split("/")[-1])
+
+    if check_quality(i) != True:
+        print("low quality")
+        return None
+    if (i.split("/")[-1]).split("_")[0] + ".pdb" in pdb_list:
+        return None
+
+    try:
+        # CG mapping
+        if mode == "martini":
+            CG_data = martini_mapping(i, NA_type=NA_type)
+            CG_data_ = CG_data
+        elif mode == "com":
+            CG_data = com_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+        elif mode == "c3p":
+            CG_data = c3p_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+        elif mode == "c4p":
+            CG_data = c4p_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+        elif mode == "o3p":
+            CG_data = o3p_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+        elif mode == "p":
+            CG_data = p_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+        elif mode == "pc4pn":
+            CG_data = pc4pn_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+        elif mode == "spn3":
+            CG_data = spn3_mapping(i, NA_type=NA_type)
+            CG_data_ = martini_mapping(i, NA_type=NA_type)
+
+        # total properties
+        embed_vector_list = []
+        bond_scale_list = []
+        bond_vector_list = []
+        angle_list_list = []
+        torsion_list_list = []
+        contact_list_list = []
+        coord_key_list = []
+        coord_key_3p_list = []
+        bb_pos_list = []
+        bb4_feature_list = []
+        #
+        # by segids
+        resname_list = list(dict.fromkeys(CG_data['segids']))
+        for seg in resname_list:
+            indices_seg = [i for i, x in enumerate(CG_data['segids']) if x == seg]
+            pos_segid = np.array([CG_data['coords'][i] for i in indices_seg])
+            resname_segid = [CG_data['resname'][i] for i in indices_seg]
+            resid_segid = [CG_data['resids'][i] for i in indices_seg]
+
+            #
+            # build input (get from CG model - BB1, BB2, BB3)
+            if mode in ['martini', 'pc4pn', 'spn3']:
+                bb_index = get_first_three_indices_flat_list(resid_segid)
+                resname_key = [NA_table[resname_segid[i]] for i in bb_index[::3]]
+            else:
+                bb_index = range(len(resid_segid))
+                resname_key = [NA_table[resname_segid[i]] for i in bb_index]
+
+            bb_coord = [pos_segid[i] for i in bb_index]
+            coord_key = []
+            bb_triangle_list = []
+            bb_pos = []
+            bb4_feature = []
+            coord_key_3p = []
+
+            # for center of mass
+            uni_resid = list(dict.fromkeys(resid_segid))
+            for ci_ in uni_resid:
+                indices = [i for i, v in enumerate(resid_segid) if v == ci_]
+                coord_key.append(np.mean(pos_segid[indices], axis=0))
+            #
+            if mode in ("pc4pn", "spn3"):
+                for ci_ in uni_resid:
+                    indices = [i for i, v in enumerate(resid_segid) if v == ci_]
+                    coord_key_3p.append(pos_segid[indices])
+
+            # for martini
+            if mode == "martini":
+                for ck_ in range(int(len(bb_index) / 3)):
+                    bb_pos.append(torch.tensor(transform_points(bb_coord[ck_ * 3:ck_ * 3 + 3])).reshape(9))
+
+                #
+                # 4-bead feature
+                CG_data_bb4 = martini_mapping(i, NA_type=NA_type)
+                indices_seg_bb4 = [i for i, x in enumerate(CG_data_bb4['segids']) if x == seg]
+                #
+                pos_segid_bb4 = [CG_data_bb4['coords'][i] for i in indices_seg_bb4]
+                resname_segid_bb4 = [CG_data_bb4['resname'][i] for i in indices_seg_bb4]
+                resid_segid_bb4 = [CG_data_bb4['resids'][i] for i in indices_seg_bb4]
+                bb_index_bb4 = get_first_three_indices_flat_list(resid_segid_bb4)
+                #
+                bb_coord_bb4 = [pos_segid_bb4[i] for i in bb_index_bb4]
+                bb4_feature = []
+                for ck_ in range(int(len(bb_index_bb4) / 3)):
+                    real_index = bb_index_bb4[ck_ * 3]
+                    bb4_feature.append(calculate_4points_properties(pos_segid_bb4[real_index:real_index + 4]))
+
+            ## geomertic parameter - bond (4) + angle (1) + torsion (8)
+            angle_list, torsion_list = calculate_angles_and_torsions2(np.array(coord_key))
+            angle_list = torch.nn.functional.pad(angle_list, (1, 1), 'constant', 0)
+            torsion_list = torch.nn.functional.pad(torsion_list, (3, 3), 'constant', 0)
+
+            angle_list_ = []
+            torsion_list_ = []
+            for case_i in range(len(coord_key)):
+                angle_list_.append(np.sin(angle_list[case_i]))
+                torsion_list_.append(torch.concatenate([torch.sin(torsion_list[case_i:case_i + 4]), torch.cos(torsion_list[case_i:case_i + 4])]))
+            angle_list_ = (torch.stack(angle_list_)).unsqueeze(1)
+            torsion_list_ = torch.stack(torsion_list_)
+
+            ## contact number (1)
+            _, contact_list = calculate_neighbors_within_cutoff(coord_key, 10)
+            contact_list = contact_list.unsqueeze(1)
+
+            ## bond scale and vector - scale (4), vector (12)
+            bond_scale, bond_vector = calculate_bond_properties(coord_key)
+
+            ## residue embed (10)
+            embed_vector = embed_model(torch.tensor(resname_key))
+
+            # add into list
+            embed_vector_list.append(embed_vector)
+            bond_scale_list.append(bond_scale)
+            angle_list_list.append(angle_list_)
+            torsion_list_list.append(torsion_list_)
+            contact_list_list.append(contact_list)
+            bond_vector_list.append(bond_vector.view(-1, 5, 3))
+            bb4_feature_list += bb4_feature
+            bb_pos_list += bb_pos
+            coord_key_list += coord_key
+            coord_key_3p_list += coord_key_3p
+
+        # concat
+        embed_vector = torch.cat(embed_vector_list, dim=0)
+        bond_scale = torch.cat(bond_scale_list, dim=0)
+        angle_list_ = torch.cat(angle_list_list, dim=0)
+        torsion_list_ = torch.cat(torsion_list_list, dim=0)
+        contact_list = torch.cat(contact_list_list, dim=0)
+        bond_vector = torch.cat(bond_vector_list, dim=0)
+        coord_key = coord_key_list
+        coord_key_3p = coord_key_3p_list
+        bb_pos = bb_pos_list
+        bb4_feature = bb4_feature_list
+
+        # skip sub res_id
+        if torch.isnan(bond_scale).any() == True:
+            print("sub_id")
+            return None
+
+        # build output (get from FA model)
+        result = calculate_na_info(i)
+        sample_label_s = []
+        sample_label_a = []
+        for j in result:
+            label_s = torch.tensor([j['alpha'], j['beta'],
+                                    j['gamma'], j['delta'],
+                                    j['epsilon'], j['zeta'],
+                                    j['v0'], j['v1'],
+                                    j['v2'], j['v3'],
+                                    j['v4'],
+                                    j['alpha_a'], j['beta_a'],
+                                    j['gamma_a'], j['delta_a'],
+                                    j['epsilon_a'], j['zeta_a'],
+                                    j['alpha_b'], j['beta_b'],
+                                    j['gamma_b'], j['delta_b'],
+                                    j['epsilon_b'], j['zeta_b']])
+
+            sample_label_s.append(label_s)
+            sample_label_a.append(j['unit_pos_origin'])
+
+        # skip sub res_id
+        if len(result) != bond_scale.shape[0]:
+            print("sub_id")
+            return None
+        #
+        CG_data['mol_name'] = i.split("/")[-1]
+        CG_data['martini'] = CG_data_
+
+        out = {}
+        out["node_scale"] = torch.cat([embed_vector, bond_scale, angle_list_, torsion_list_], dim=1).float()
+        out["node_vector"] = bond_vector.float()
+        out["bb_feature"] = torch.stack(bb4_feature).float() if mode == "martini" else None
+        out["output_a"] = torch.stack(sample_label_a).float()
+
+        martini_structure, mask_list = cg_format_training([CG_data], mode=mode)
+        if (martini_structure[:, :-1, :] == 0).all(dim=-1).any():
+            print("missing atoms")
+            return None
+
+        mask_tensor = torch.zeros([martini_structure.shape[0], 1])
+        mask_tensor[mask_list] = 1
+        out["martini_structure"] = martini_structure
+        out["mask_tensor"] = mask_tensor
+
+        out["coords_3p"] = torch.from_numpy(np.array(coord_key_3p)) if mode in ("pc4pn", "spn3") else None
+        out["coords"] = torch.from_numpy(np.array(coord_key))
+
+        return out
+
+    except:
+        print(traceback.format_exc())
+        print(i.split("/")[-1] + " failed")
+        return None
+    finally:
+        gc.collect()
+
+
+class NucleotideDataset_tensor_worker(Dataset):
+    """Multiprocessing (worker) version of NucleotideDataset_tensor.
+
+    Produces exactly the same data in exactly the same order as
+    NucleotideDataset_tensor, but parses the PDB files in parallel across
+    `num_workers` processes.
+    """
+
+    def __init__(self,
+                 path: str,
+                 mode: str,
+                 NA_type: str,
+                 num_embed: int = 8,
+                 embed_dim: int = 10,
+                 embed_mode: str = "embed",
+                 num_workers: int = None):
+        # setup seed for embedding (cpu) -- matches NucleotideDataset_tensor
+        seed = 22
+        torch.manual_seed(seed)
+        random.seed(seed)
+        np.random.seed(seed)
+
+        # setup seed for embedding (cuda)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+            torch.backends.cudnn.deterministic = True
+            torch.backends.cudnn.benchmark = False
+
+        self.path = path
+        self.mode = mode
+        self.NA_type = NA_type
+        self.num_embed = num_embed
+        self.embed_dim = embed_dim
+        self.embed_mode = embed_mode
+        self.num_workers = num_workers if num_workers is not None else (os.cpu_count() or 1)
+        self.NA_table = {"A": 0, "C": 1, "G": 2, "U": 3, "DA": 4, "DC": 5, "DG": 6, "DT": 7}
+        # keep a local embed_model for API parity with NucleotideDataset_tensor
+        self.embed_model = EmbeddingModule(num_embed, embed_dim, embed_mode)
+        (self.node_scale, self.node_vector, self.bb_feature, self.output_a,
+         self.martini_structure, self.mask_list, self.coords, self.coords_3p) = self.dataset_parser()
+
+    def __len__(self):
+        return len(self.node_scale)
+
+    def __getitem__(self, idx):
+        if self.mode == "martini":
+            return {
+                "node_scale": self.node_scale[idx],
+                "node_vector": self.node_vector[idx],
+                "bb_feature": self.bb_feature[idx],
+                "output_a": self.output_a[idx],
+                "martini_structure": self.martini_structure[idx],
+                "mask_list": self.mask_list[idx],
+            }
+        elif self.mode in ("pc4pn", "spn3"):
+            return {
+                "node_scale": self.node_scale[idx],
+                "node_vector": self.node_vector[idx],
+                "output_a": self.output_a[idx],
+                "martini_structure": self.martini_structure[idx],
+                "mask_list": self.mask_list[idx],
+                "coords": self.coords[idx],
+                "coords_3p": self.coords_3p[idx],
+            }
+        else:
+            return {
+                "node_scale": self.node_scale[idx],
+                "node_vector": self.node_vector[idx],
+                "output_a": self.output_a[idx],
+                "martini_structure": self.martini_structure[idx],
+                "mask_list": self.mask_list[idx],
+                "coords": self.coords[idx],
+            }
+
+    # Nucleotide mapping + input + output (parallel over files, order preserved)
+    def dataset_parser(self):
+        all_file_list = get_absolute_file_paths_listdir(self.path)
+
+        total_node_scale = []
+        total_node_vector = []
+        total_bb_feature = []
+        total_output_a = []
+        total_martini_structure = []
+        total_mask_list = []
+        total_coords = []
+        total_coords_3p = []
+
+        with open('before_rna.txt', 'r') as f:
+            pdb_list = [f"{line.strip()}.pdb" for line in f if line.strip()]
+
+        initargs = (self.mode, self.NA_type, self.num_embed,
+                    self.embed_dim, self.embed_mode, pdb_list)
+
+        # imap preserves the order of all_file_list, so the surviving (non-None)
+        # results appear in exactly the same order as the serial parser.
+        with mp.Pool(processes=self.num_workers,
+                     initializer=_nds_worker_init,
+                     initargs=initargs) as pool:
+            for out in pool.imap(_nds_process_one_file, all_file_list):
+                if out is None:
+                    continue
+                total_node_scale.append(out["node_scale"])
+                total_node_vector.append(out["node_vector"])
+                if self.mode == "martini":
+                    total_bb_feature.append(out["bb_feature"])
+                total_output_a.append(out["output_a"])
+                total_martini_structure.append(out["martini_structure"])
+                total_mask_list.append(out["mask_tensor"])
+                if self.mode in ("pc4pn", "spn3"):
+                    total_coords_3p.append(out["coords_3p"])
+                total_coords.append(out["coords"])
+
+        if self.mode == "martini":
+            return total_node_scale, total_node_vector, total_bb_feature, total_output_a, total_martini_structure, total_mask_list, [], []
+        else:
             return total_node_scale, total_node_vector, [], total_output_a, total_martini_structure, total_mask_list, total_coords, total_coords_3p
 #
 class NucleotideDataset_confidence(Dataset):
@@ -666,7 +1062,7 @@ class CachedNucleotideDataset_tensor(Dataset):
         self.mask_list = ([d["mask_list"] for d in data])
         if mode != "martini":
             self.coords_list = ([d["coords"] for d in data])
-        if mode == "pc4pn":
+        if mode in ("pc4pn", "spn3"):
             self.coords_3p = ([d["coords_3p"] for d in data])
 
         # 防呆檢查
@@ -686,7 +1082,7 @@ class CachedNucleotideDataset_tensor(Dataset):
                 "martini_structure": self.martini_structure[idx].detach(),
                 "mask_list": self.mask_list[idx].detach()
             }
-        elif self.mode == "pc4pn":
+        elif self.mode in ("pc4pn", "spn3"):
             return {
                 "node_scale": self.node_scale[idx].detach(),
                 "node_vector": self.node_vector[idx].detach(),
@@ -771,7 +1167,7 @@ def cg_format_training(cg_object, mode = None):
             start = 0
             for i in range(len(counts)):
                 coord_sel = torch.from_numpy(martini_coord_seg[start:start + counts[i], :])
-                if mode  == "pc4pn":
+                if mode in ("pc4pn", "spn3"):
                     coord_sel_pos = torch.from_numpy(coord_seg[i*3:i*3+3, :])
                     #center = coord_sel.mean(dim=0)
                     points_translated = coord_sel - coord_sel_pos.mean(dim=0)
@@ -1629,7 +2025,9 @@ class NucleotideDatasetPredictionCGFM(Dataset):
                     CG_data = p_mapping(i,NA_type=self.NA_type, mode="prediction")
                 elif self.mode == "pc4pn":
                     CG_data = pc4pn_mapping(i,NA_type=self.NA_type, mode="prediction")
-                
+                elif self.mode == "spn3":
+                    CG_data = spn3_mapping(i,NA_type=self.NA_type, mode="prediction")
+
                 # total properties
                 embed_vector_list = []
                 bond_scale_list = []
@@ -1658,7 +2056,7 @@ class NucleotideDatasetPredictionCGFM(Dataset):
 
                     #
                     # build input (get from CG model - BB1, BB2, BB3)
-                    if self.mode in ['martini', 'pc4pn']:
+                    if self.mode in ['martini', 'pc4pn', 'spn3']:
                         bb_index = get_first_three_indices_flat_list(_group_seg)
                         resname_key = [self.NA_table[resname_segid[i]] for i in bb_index[::3]]
                     else:
@@ -1686,7 +2084,7 @@ class NucleotideDatasetPredictionCGFM(Dataset):
                         indices = [i for i, v in enumerate(_group_seg) if v == gi_]
                         coord_key.append(np.mean(pos_segid[indices], axis = 0))
                     #
-                    if self.mode == "pc4pn":
+                    if self.mode in ("pc4pn", "spn3"):
                         for gi_ in uni_group:
                             indices = [i for i, v in enumerate(_group_seg) if v == gi_]
                             coord_key_3p.append(torch.from_numpy(pos_segid[indices]).unsqueeze(0))
@@ -1748,9 +2146,9 @@ class NucleotideDatasetPredictionCGFM(Dataset):
 
             gc.collect()
 
-        if self.mode == "pc4pn":
-            return (torch.cat(total_node_scale, dim=0), 
-                    torch.cat(total_node_vector, dim=0), 
+        if self.mode in ("pc4pn", "spn3"):
+            return (torch.cat(total_node_scale, dim=0),
+                    torch.cat(total_node_vector, dim=0),
                     torch.cat(total_mask_list, dim=0),
                     torch.cat(total_martini_structure, dim=0),
                     torch.cat(ref_pos, dim=0),
@@ -1800,6 +2198,10 @@ if __name__=="__main__":
 
     dataset = NucleotideDataset_tensor('../openfold_dataset_pdb/output_dna', mode="pc4pn", NA_type = "DNA")
     torch.save(dataset, "DNA/dna_train_pc4pn_dataset_pdb_final_sw.pt")
+    print(len(dataset))
+
+    dataset = NucleotideDataset_tensor('../openfold_dataset_pdb/output_dna', mode="spn3", NA_type = "DNA")
+    torch.save(dataset, "DNA/dna_train_spn3_dataset_pdb_final_sw.pt")
     print(len(dataset))
 
 

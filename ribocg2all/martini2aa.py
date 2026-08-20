@@ -8,7 +8,7 @@ from .dataloader import (
     NucleotideDatasetPredictionCG_aug,
 )
 from .mapping import fix_duplicate_resids
-from .models import DiT_FM
+from .models import DiT_FM, convert_legacy_attn_state_dict
 from psfgen import PsfGen
 import time
 import traceback
@@ -311,6 +311,7 @@ class martini2aa:
         model.to(device)
         ckpt = torch.load(model_path, map_location=device)
         state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+        state_dict = convert_legacy_attn_state_dict(state_dict)
         model.load_state_dict(state_dict)
         self.model = model
         self.device = device

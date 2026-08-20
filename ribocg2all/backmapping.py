@@ -288,7 +288,7 @@ def merge_pdb(pdb_files: list[str], output_path: str) -> None:
 
 
 # Valid CG styles understood by the ribocg2all NA pipeline
-_VALID_NA_MODES = ("martini", "com", "c4p", "pc4pn", "p", "c3p")
+_VALID_NA_MODES = ("martini", "com", "c4p", "pc4pn", "spn3", "p", "c3p")
 
 # cg2all single-bead models whose input PDB must have every bead named "CA"
 _SINGLE_BEAD_CA_MODELS = {"CalphaBasedModel", "ResidueBasedModel"}
@@ -370,7 +370,7 @@ def run_backmapping(
         Output directory.  Created if it does not exist.
     mode_na:
         CG representation used for nucleic acids.
-        Choices: ``martini``, ``com``, ``c4p``, ``pc4pn``, ``p``, ``c3p``.
+        Choices: ``martini``, ``com``, ``c4p``, ``pc4pn``, ``spn3``, ``p``, ``c3p``.
         Default: ``com``.
     mode_prot:
         cg2all model type for protein back-mapping.  Accepts canonical names
@@ -766,6 +766,12 @@ _DEFAULT_CONSTRAIN = (
     "(protein and name N CA C O) or (nucleic and name C1' C2' C3' C4' O4' P)"
 )
 
+# Disorder-mode restraints: many short, loosely-defined chains, so only the
+# coarsest anchors are held —
+#   - protein : CA
+#   - NA      : P
+_DISORDER_CONSTRAIN = "(protein and name CA) or (nucleic and name P)"
+
 # First side-chain atom (orientation anchor), restrained more weakly than the
 # backbone so the attachment point is held while the rest of the side chain
 # relaxes:
@@ -782,15 +788,19 @@ _DEFAULT_CONSTRAIN_SC = (
 def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool = False) -> None:
     """Build PSF + energy-minimise *pdb_path* in-place (PSF mode, protein+NA).
 
-    Steps:  500 when mode_disorder=True (many short chains),
+    Steps:  1000 when mode_disorder=True (many short chains),
             100 otherwise (complex or simple single-chain).
 
-    Constrained atoms (harmonic restraints, k = 1000 kcal/mol/Å²):
-      - Protein backbone  (N, CA, C, O)
-      - NA sugar pucker   (C1', C2', C3', C4', O4')
-      - NA phosphate      (P)
+    Constrained atoms (harmonic restraints, k = 1000 kcal/mol/Å² for both):
+      mode_disorder=True:
+        - Protein CA
+        - NA phosphate (P)
+      mode_disorder=False:
+        - Protein backbone  (N, CA, C, O)
+        - NA sugar pucker   (C1', C2', C3', C4', O4')
+        - NA phosphate      (P)
 
-    First side-chain atom (weaker anchor, k = 100 kcal/mol/Å²):
+    First side-chain atom (weaker anchor, k = 100 kcal/mol/Å², non-disorder only):
       - Protein           (CB)
       - NA glycosidic N   (N9 purine / N1 pyrimidine)
 
@@ -828,16 +838,16 @@ def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool =
 
     # ── Step 2: energy minimisation ──────────────────────────────────────────
     schedule = "disorder" if mode_disorder else ("complex" if is_complex else "simple")
-    print(f"  Minimising (schedule={schedule}, max_iter={max_iterations}, constrain: backbone + sugar pucker"
-          + ("" if mode_disorder else " + side-chain anchor") + ")...")
+    print(f"  Minimising (schedule={schedule}, max_iter={max_iterations}, report_freq={report_freq}, constrain: "
+          + ("CA + P" if mode_disorder else "backbone + sugar pucker + side-chain anchor") + ")...")
     try:
         run_minimization(
             input_pdb=pdb_path,
             output_pdb=pdb_path,
             psf_file=psf_path,
             param_files=param_files,
-            constrain_selection=_DEFAULT_CONSTRAIN,
-            force_constant=100.0 if mode_disorder else 1000.0,
+            constrain_selection=_DISORDER_CONSTRAIN if mode_disorder else _DEFAULT_CONSTRAIN,
+            force_constant=1000.0,
             extra_constrain_selection=None if mode_disorder else _DEFAULT_CONSTRAIN_SC,
             extra_force_constant=100.0,
             max_iterations=max_iterations,

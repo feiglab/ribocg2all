@@ -36,6 +36,12 @@ WEIGHT_URLS: dict[str, str] = {
         "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_pc4pn.pth"
     ),
+    # NOTE: no trained checkpoint has been uploaded for "spn3" yet — this URL
+    # will 404 until best_spn3.pth is trained and pushed to the HF repo.
+    "best_spn3.pth": (
+        "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
+        "best_spn3.pth"
+    ),
     "best_p.pth": (
         "https://huggingface.co/ambrosehui/ribocg2all/resolve/main/"
         "best_p.pth"
@@ -52,6 +58,7 @@ MODE_WEIGHTS: dict[str, list[str]] = {
     "com":     ["best_martini.pth", "best_com.pth"],
     "c4p":     ["best_martini.pth", "best_c4p.pth"],
     "pc4pn":   ["best_martini.pth", "best_pc4pn.pth"],
+    "spn3":    ["best_martini.pth", "best_spn3.pth"],
     "p":       ["best_martini.pth", "best_p.pth"],
     "c3p":     ["best_martini.pth", "best_c3p.pth"],
 }

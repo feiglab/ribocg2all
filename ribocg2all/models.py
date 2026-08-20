@@ -134,6 +134,25 @@ class ExpNormalSmearing(nn.Module):
         )
 
 
+def convert_legacy_attn_state_dict(state_dict):
+    """Remap older checkpoints (separate attn.q_proj/k_proj/v_proj) onto the
+    fused attn.in_proj_weight/in_proj_bias layout used by nn.MultiheadAttention."""
+    if not any(k.endswith(".attn.q_proj.weight") for k in state_dict):
+        return state_dict
+    state_dict = dict(state_dict)
+    prefixes = [k[: -len(".attn.q_proj.weight")] for k in state_dict if k.endswith(".attn.q_proj.weight")]
+    for prefix in prefixes:
+        qw = state_dict.pop(f"{prefix}.attn.q_proj.weight")
+        kw = state_dict.pop(f"{prefix}.attn.k_proj.weight")
+        vw = state_dict.pop(f"{prefix}.attn.v_proj.weight")
+        qb = state_dict.pop(f"{prefix}.attn.q_proj.bias")
+        kb = state_dict.pop(f"{prefix}.attn.k_proj.bias")
+        vb = state_dict.pop(f"{prefix}.attn.v_proj.bias")
+        state_dict[f"{prefix}.attn.in_proj_weight"] = torch.cat([qw, kw, vw], dim=0)
+        state_dict[f"{prefix}.attn.in_proj_bias"] = torch.cat([qb, kb, vb], dim=0)
+    return state_dict
+
+
 class DiT_FM(nn.Module):
     def __init__(
         self,
