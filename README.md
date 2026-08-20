@@ -112,6 +112,16 @@ Notes:
 - The dataset is split automatically 90% / 10% into train/valid (fixed seed) — no manual splitting or source-ratio weighting needed.
 
 ## Citing
-```json
+If you use ribocg2all in your research, please cite:
 
+> Wei-Han Hui, Giacomo Janson, and Michael Feig. "RiboCG2All: A Hierarchical Back-Mapping Framework for Nucleic Acid-Inclusive Biomolecular Systems via Flow-Matching."
+
+```bibtex
+@article{hui_ribocg2all,
+  title   = {RiboCG2All: A Hierarchical Back-Mapping Framework for Nucleic Acid-Inclusive Biomolecular Systems via Flow-Matching},
+  author  = {Hui, Wei-Han and Janson, Giacomo and Feig, Michael},
+  note    = {Department of Biochemistry and Molecular Biology, Michigan State University, East Lansing, Michigan 48824, United States of America},
+}
 ```
+
+Correspondence: Michael Feig (mfeiglab@gmail.com)
