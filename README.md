@@ -117,7 +117,7 @@ If you use ribocg2all in your research, please cite:
 > Wei-Han Hui, Giacomo Janson, and Michael Feig. "RiboCG2All: A Hierarchical Back-Mapping Framework for Nucleic Acid-Inclusive Biomolecular Systems via Flow-Matching."
 
 ```bibtex
-@article{hui_ribocg2all,
+@article{ribocg2all,
   title   = {RiboCG2All: A Hierarchical Back-Mapping Framework for Nucleic Acid-Inclusive Biomolecular Systems via Flow-Matching},
   author  = {Hui, Wei-Han and Janson, Giacomo and Feig, Michael},
   note    = {Department of Biochemistry and Molecular Biology, Michigan State University, East Lansing, Michigan 48824, United States of America},
