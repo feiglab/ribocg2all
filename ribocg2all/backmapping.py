@@ -1,0 +1,876 @@
+from __future__ import annotations
+
+from .all2martini import cg2martini
+from .martini2aa import martini2aa
+from cg2all import run_convert as cg2all_run_convert
+from cg2all.script.convert_cg2all import _CG_MODEL_ALIASES as _CG2ALL_MODEL_ALIASES
+from .weights_manager import get_weights_dir, ensure_weights
+import argparse
+import time
+import traceback
+import torch
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from .dataloader import get_absolute_file_paths_listdir
+import numpy as np
+import MDAnalysis as mda
+
+# CHARMM parameter files bundled with the package
+_PKG_DIR = Path(__file__).parent
+_PARAM_FILES = [
+    str(_PKG_DIR / "par_all36_na.prm"),
+    str(_PKG_DIR / "par_all36_prot.prm"),
+]
+
+
+# Residue names recognised as nucleic acids.
+# Bare "T" is included so a thymine written without the DNA "D" prefix is still
+# recognised as NA (it is promoted to "DT" via _BARE_TO_D_RESNAME); without it
+# such a residue would be dropped by _detect_chains / mis-classified as protein
+# by the complex mask.
+_NA_RESNAMES = {
+    "DG", "DC", "DT", "DA",
+    "A", "U", "C", "G", "T",
+    "GUA", "ADE", "CYT", "URA", "THY",
+}
+
+
+def _detect_segments(pdb_path: str) -> tuple[list[str], list[str]]:
+    """Return (protein_segids, na_segids) for a CG PDB file.
+
+    Segments are classified by their residue names.  A segment whose resnames
+    are *all* NA names is an NA segment; a segment whose resnames are *all*
+    non-NA names is a protein segment.  Mixed segments are added to *both*
+    lists — the caller must use resname-aware selection when writing them.
+    """
+    u = mda.Universe(pdb_path)
+    try:
+        protein_segs, na_segs = [], []
+        for seg in u.segments:
+            resnames = set(seg.residues.resnames)
+            na_part   = resnames & _NA_RESNAMES
+            prot_part = resnames - _NA_RESNAMES
+            if na_part:
+                na_segs.append(seg.segid)
+            if prot_part:
+                protein_segs.append(seg.segid)
+        return protein_segs, na_segs
+    finally:
+        u.trajectory.close()
+
+
+def _fmt_coord(v: float) -> str:
+    """Format a coordinate into the PDB 8-char field (%.3f convention).
+
+    Standard PDB uses %8.3f for x/y/z, which overflows for |v| >= 10000.
+    When the value is too wide we reduce decimal places until it fits so the
+    column alignment is preserved and MDAnalysis / MDtraj can still parse it.
+    """
+    for dec in (3, 2, 1, 0):
+        s = f"{v:.{dec}f}"
+        if len(s) <= 8:
+            return s.rjust(8)
+    return f"{v:8g}"
+
+
+def _write_atoms_pdb(atoms, out_path: str) -> None:
+    """Write an MDAnalysis AtomGroup to PDB using strict column-aligned format.
+
+    MDAnalysis's built-in PDB writer can produce atom-name fields that are
+    only 3 characters wide (instead of the PDB-standard 4) when the element
+    symbol is unknown.  That shifts every subsequent field left by one column,
+    causing MDtraj (used by cg2all) to raise "Misaligned residue name".
+
+    This writer always produces the canonical 80-column ATOM record so both
+    MDAnalysis and MDtraj can round-trip the file without issue.
+    """
+    with open(out_path, "w") as f:
+        for i, atom in enumerate(atoms):
+            # Prefer the original chain-ID letter (PDB col 22, atom.chainID in
+            # MDAnalysis >= 2.x) over atom.segid, which can be the 4-char legacy
+            # SEGID field (cols 73-76) and would collapse multiple chains into
+            # the same letter, breaking per-chain disorder mode processing.
+            chain = (getattr(atom, "chainID", "") or "").strip()
+            if not chain:
+                chain = (atom.segid or "A")[0]
+            chain = chain[0]  # guard: always single character
+            x, y, z = atom.position
+            f.write(
+                "ATOM  {serial:5d} {name:<4s} {resname:>3s} {chain:1s}{resid:4d}    "
+                "{x}{y}{z}  1.00  0.00\n".format(
+                    serial=i + 1,
+                    name=atom.name,
+                    resname=atom.resname,
+                    chain=chain,
+                    resid=int(atom.resid),
+                    x=_fmt_coord(float(x)),
+                    y=_fmt_coord(float(y)),
+                    z=_fmt_coord(float(z)),
+                )
+            )
+        f.write("END\n")
+
+
+def _write_segments(pdb_path: str, segids: list[str], out_path: str,
+                    na_only: bool = False, prot_only: bool = False) -> None:
+    """Write selected segments to a new PDB file.
+
+    Parameters
+    ----------
+    na_only:
+        When True, restrict selection to residues whose names are in
+        ``_NA_RESNAMES``.  Use this when writing the NA file for mixed segments.
+    prot_only:
+        When True, restrict selection to residues whose names are *not* in
+        ``_NA_RESNAMES``.  Use this when writing the protein file for mixed
+        segments so that RNA residues are excluded.
+    """
+    u = mda.Universe(pdb_path)
+    try:
+        seg_str = "segid " + " ".join(segids)
+        if na_only:
+            resname_str = " ".join(_NA_RESNAMES)
+            sel_str = f"({seg_str}) and (resname {resname_str})"
+        elif prot_only:
+            resname_str = " ".join(_NA_RESNAMES)
+            sel_str = f"({seg_str}) and not (resname {resname_str})"
+        else:
+            sel_str = seg_str
+        sel = u.select_atoms(sel_str)
+        _write_atoms_pdb(sel, out_path)
+    finally:
+        u.trajectory.close()
+
+
+# Bare single-letter NA codes that are ambiguous between DNA and RNA.  Some
+# upstream CG/backbone-prediction tools write the first (5') nucleotide of a
+# DNA chain using these bare codes instead of the DNA-specific D-prefixed form
+# (e.g. "A" instead of "DA"), even though every other residue in the same
+# chain correctly uses "DA"/"DG"/"DC"/"DT".
+_BARE_TO_D_RESNAME = {"A": " DA", "G": " DG", "C": " DC", "T": " DT"}
+
+
+def _apply_input_resnames(output_pdb: str, ref_pdb: str) -> None:
+    """Overwrite resnames in output_pdb using the original input PDB as ground truth.
+
+    Matches residues by their **position within each chain** (1st, 2nd, 3rd, …
+    residue encountered in file order) rather than by literal resid *value*.
+    psfgen's PSF-building step (inside minimize.py's ``_generate_psf``) can
+    renumber a segment's residues (e.g. an input starting at resid 2 comes out
+    starting at resid 1), which silently breaks resid-value matching — most
+    positions still look "correct" by coincidence when a run of consecutive
+    residues shares the same base, but boundary residues (most visibly the
+    first residue of a chain, which then has no matching resid at all) come
+    out wrong.  Position-based matching is invariant to any such renumbering
+    as long as residue *count and order* per chain are preserved, which
+    backmapping always guarantees.
+
+    Chain-level DNA consistency check: if a chain's residues are majority
+    D-prefixed (DA/DG/DC/DT), any residue in that same chain that still
+    carries a bare code (A/G/C/T — missing the D prefix, e.g. from OpenMM's
+    own PDB writer collapsing ambiguous CHARMM names) is promoted to the
+    D-prefixed form before being applied, rather than blindly propagating the
+    inconsistent bare name.
+    """
+    ref_chain_resnames: dict[str, list[str]] = {}
+    seen_ref: set[tuple[str, str]] = set()
+    try:
+        with open(ref_pdb) as f:
+            for line in f:
+                if line.startswith(("ATOM  ", "HETATM")):
+                    chain = line[21]
+                    resid = line[22:26].strip()
+                    key = (chain, resid)
+                    if key not in seen_ref:
+                        seen_ref.add(key)
+                        ref_chain_resnames.setdefault(chain, []).append(line[17:20])
+    except Exception:
+        return
+
+    if not ref_chain_resnames:
+        return
+
+    # Chain-level DNA-majority promotion of bare (missing-D) codes.
+    for chain, resnames in ref_chain_resnames.items():
+        na_total = 0
+        dna_count = 0
+        for resname_raw in resnames:
+            rn = resname_raw.strip()
+            if rn in _NA_RESNAMES:
+                na_total += 1
+                if len(rn) == 2 and rn[0] == "D":
+                    dna_count += 1
+        if na_total and dna_count / na_total > 0.5:
+            ref_chain_resnames[chain] = [
+                _BARE_TO_D_RESNAME.get(rn.strip(), rn) for rn in resnames
+            ]
+
+    try:
+        with open(output_pdb) as f:
+            raw_lines = f.readlines()
+    except Exception:
+        return
+
+    # First pass: count residues per output chain so we can require an exact
+    # per-chain length match before applying corrections.  In disorder mode the
+    # output chain letters are reassigned A,B,C… by index and no longer line up
+    # with the input's col-22 letters; matching a mismatched chain by position
+    # would corrupt resnames (e.g. writing input chain 'A' names onto a
+    # different output chain that merely happens to share the letter).  When the
+    # lengths differ we skip that chain entirely and defer to the resnames the
+    # model / psfgen / minimisation already produced, which are DNA/RNA-correct.
+    out_chain_count: dict[str, int] = {}
+    seen_count: set[tuple[str, str]] = set()
+    for line in raw_lines:
+        if line.startswith(("ATOM  ", "HETATM")):
+            key = (line[21], line[22:26].strip())
+            if key not in seen_count:
+                seen_count.add(key)
+                out_chain_count[line[21]] = out_chain_count.get(line[21], 0) + 1
+
+    lines = []
+    changed = 0
+    chain_pos: dict[str, int] = {}
+    seen_out: set[tuple[str, str]] = set()
+    try:
+        for line in raw_lines:
+            if line.startswith(("ATOM  ", "HETATM")):
+                chain = line[21]
+                resid = line[22:26].strip()
+                key = (chain, resid)
+                if key not in seen_out:
+                    seen_out.add(key)
+                    chain_pos[chain] = chain_pos.get(chain, -1) + 1
+                ref_list = ref_chain_resnames.get(chain)
+                pos = chain_pos.get(chain, 0)
+                if (ref_list is not None
+                        and len(ref_list) == out_chain_count.get(chain)
+                        and pos < len(ref_list)):
+                    new_resname = ref_list[pos]
+                    if line[17:20] != new_resname:
+                        line = line[:17] + new_resname + line[20:]
+                        changed += 1
+            lines.append(line)
+        with open(output_pdb, "w") as f:
+            f.writelines(lines)
+        if changed:
+            print(f"  [resname fix] applied {changed} resname corrections from input reference")
+    except Exception:
+        pass
+
+
+def merge_pdb(pdb_files: list[str], output_path: str) -> None:
+    """Merge multiple all-atom PDB files into one, renumbering atom serials.
+
+    Uses direct PDB text concatenation rather than MDAnalysis read+write to
+    preserve the chain letter (col 22) and SEGID (cols 73-76) exactly as
+    written by psfgen.  Only ATOM/HETATM and TER records are kept; MODEL,
+    REMARK, END are dropped and a single END is appended at the end.
+    """
+    serial = 1
+    with open(output_path, "w") as fout:
+        for pdb_file in pdb_files:
+            with open(pdb_file) as fin:
+                for line in fin:
+                    if line.startswith(("ATOM  ", "HETATM")):
+                        # PDB serial field is 5 chars (max 99999). Wrap modulo
+                        # 100000 so the field never overflows to 6+ chars, which
+                        # would shift every subsequent column and break float
+                        # parsing of the coordinate fields.
+                        fout.write(f"ATOM  {serial % 100000:5d}{line[11:]}")
+                        serial += 1
+                    elif line.startswith("TER"):
+                        fout.write(line)
+    with open(output_path, "a") as fout:
+        fout.write("END\n")
+
+
+# Valid CG styles understood by the ribocg2all NA pipeline
+_VALID_NA_MODES = ("martini", "com", "c4p", "pc4pn", "spn3", "p", "c3p")
+
+# cg2all single-bead models whose input PDB must have every bead named "CA"
+_SINGLE_BEAD_CA_MODELS = {"CalphaBasedModel", "ResidueBasedModel"}
+
+# Canonical cg2all model names shown in the help text (aliases like "CA", "ca" also accepted)
+_PROT_MODE_CANONICAL = (
+    "CalphaBasedModel", "ResidueBasedModel",
+    "Martini", "Martini3", "PRIMO",
+    "BackboneModel", "MainchainModel",
+    "CalphaCMModel", "CalphaSCModel", "SidechainModel",
+)
+
+
+def get_parameter():
+    parser = argparse.ArgumentParser(
+        description="Back-mapping from Coarse-Grained to All-Atom (Nucleic acid / Protein / Complex)"
+    )
+    parser.add_argument("--input",       type=str, required=True,  help="Input CG PDB file or directory")
+    parser.add_argument("--output_path", type=str, required=True,  help="Output directory path")
+    parser.add_argument("--mode_na",     type=str, default="com",
+                        help=f"CG style for nucleic acids (default: com). "
+                             f"Choices: {', '.join(_VALID_NA_MODES)}")
+    parser.add_argument("--mode_prot",   type=str, default="ResidueBasedModel",
+                        help=(
+                            "Coarse-grained representation to use (optional, default=ResidueBasedModel). "
+                            "CalphaBasedModel: CA-trace (atom names should be 'CA'). "
+                            "ResidueBasedModel: Residue center-of-mass (atom names should be 'CA'). "
+                            "SidechainModel: Sidechain center-of-mass (atom names should be 'SC'). "
+                            "CalphaCMModel: CA-trace + Residue center-of-mass (atom names should be 'CA' and 'CM'). "
+                            "CalphaSCModel: CA-trace + Sidechain center-of-mass (atom names should be 'CA' and 'SC'). "
+                            "BackboneModel: Model only with backbone atoms (N, CA, C). "
+                            "MainchainModel: Model only with mainchain atoms (N, CA, C, O). "
+                            "Martini: Martini model. "
+                            "Martini3: Martini3 model. "
+                            "PRIMO: PRIMO model. "
+                            "Short aliases such as CA, RES, BB, MC are also accepted."
+                        ))
+    parser.add_argument("--weights",     type=str, default=None,
+                        help="Weights directory (default: ~/.ribocg2all/weights or $RIBOCG2ALL_WEIGHTS)")
+    parser.add_argument("--mode_disorder", action="store_true", default=False,
+                        help="Disorder mode for nucleic acids (default: False). "
+                             "When enabled, each chain is processed independently instead of being "
+                             "concatenated into a single sequence. "
+                             "Chains are processed one at a time.")
+    parser.add_argument("--minimize", action="store_true", dest="minimize",
+                        default=False,
+                        help="Run CHARMM energy minimisation after backmapping (default: disabled). "
+                             "Steps: 500 (disorder) / 100 (complex) / 100 (simple protein or NA).")
+
+    args = parser.parse_args()
+    return {
+        "input":         args.input,
+        "output":        args.output_path,
+        "mode_na":       args.mode_na,
+        "mode_prot":     args.mode_prot,
+        "weights":       args.weights,
+        "mode_disorder": args.mode_disorder,
+        "minimize":      args.minimize,
+    }
+
+
+def run_backmapping(
+    input: str,
+    output: str,
+    mode_na: str = "com",
+    mode_prot: str = "ResidueBasedModel",
+    weights: str | None = None,
+    mode_disorder: bool = False,
+    minimize: bool = False,
+) -> None:
+    """Back-map a coarse-grained PDB (or directory of PDBs) to all-atom.
+
+    Parameters
+    ----------
+    input:
+        Path to a single CG ``.pdb`` file, or a directory containing ``.pdb``
+        files.  RNA/DNA and protein segments are detected automatically.
+    output:
+        Output directory.  Created if it does not exist.
+    mode_na:
+        CG representation used for nucleic acids.
+        Choices: ``martini``, ``com``, ``c4p``, ``pc4pn``, ``spn3``, ``p``, ``c3p``.
+        Default: ``com``.
+    mode_prot:
+        cg2all model type for protein back-mapping.  Accepts canonical names
+        (``CalphaBasedModel``, ``ResidueBasedModel``, ``Martini``, …) and
+        short aliases (``CA``, ``RES``, ``BB``, ``MC``, …).
+        Default: ``ResidueBasedModel``.
+    weights:
+        Path to the weights directory.  Falls back to
+        ``~/.ribocg2all/weights`` or the ``$RIBOCG2ALL_WEIGHTS`` env var.
+    mode_disorder:
+        When *True*, each NA chain is processed independently instead of being
+        concatenated into one long sequence.  Chains are processed one at a
+        time.  Default: *False*.
+    minimize:
+        When *True* (default), run CHARMM energy minimisation (PSF mode,
+        500 L-BFGS steps) on the merged all-atom output using the bundled
+        ``par_all36_na.prm`` / ``par_all36_prot.prm`` parameter files.
+        Pass *False* or ``--no-minimize`` to skip.
+
+    Examples
+    --------
+    >>> from ribocg2all.backmapping import run_backmapping
+    >>> run_backmapping("input.pdb", "output/")
+    >>> run_backmapping("input.pdb", "output/", mode_na="com", mode_prot="CA")
+    >>> run_backmapping("input.pdb", "output/", mode_disorder=True)
+    >>> run_backmapping("input.pdb", "output/", minimize=False)
+    """
+    input_name  = input
+    output_name = output
+
+    weights_dir = get_weights_dir(weights)
+
+    if mode_na not in _VALID_NA_MODES:
+        raise ValueError(f"Unsupported --mode_na '{mode_na}'. Use: {', '.join(_VALID_NA_MODES)}")
+    if mode_prot not in _CG2ALL_MODEL_ALIASES:
+        raise ValueError(
+            f"Unsupported --mode_prot '{mode_prot}'. "
+            f"Canonical names: {', '.join(_PROT_MODE_CANONICAL)}. "
+            f"Run 'ribocg2all --help' for all accepted aliases."
+        )
+
+    # Auto-download NA weights before loading models
+    ensure_weights(mode_na, weights_dir)
+
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif torch.backends.mps.is_available():
+        device = "mps"
+    else:
+        device = "cpu"
+
+    print("=" * 30)
+    print(f"NA mode:    {mode_na}")
+    print(f"Prot mode:  {mode_prot}")
+    print(f"Device:     {device}")
+    print(f"Weights:    {weights_dir}")
+    print("=" * 30)
+
+    if ".pdb" in input_name:
+        input_name_path = [input_name]
+    else:
+        input_name_path = get_absolute_file_paths_listdir(input_name)
+        input_name_path = [i for i in input_name_path if ".pdb" in i]
+
+    if output_name[-1] != "/":
+        output_name += "/"
+    os.makedirs(output_name, exist_ok=True)
+
+    start_time = time.time()
+
+    # ── Load NA model (NA type auto-detected per file at inference time) ──────
+    model_martini2aa = martini2aa(
+        str(weights_dir / "best_martini.pth"),
+        device=device,
+        NA_type="auto",
+    )
+
+    if mode_na != "martini":
+        model_all2martini = cg2martini(
+            str(weights_dir / f"best_{mode_na}.pth"),
+            mapping_style=mode_na,
+            device=device,
+        )
+    else:
+        model_all2martini = None
+
+    # ── Process each file ─────────────────────────────────────────────────────
+    for input_path in input_name_path:
+        try:
+            base         = Path(input_path).name
+            stem         = base.replace(".pdb", "")
+            output_cg    = output_name + stem + "_cg.pdb"
+            output_final = output_name + base
+
+            # Auto-detect whether the file contains protein, NA, or both
+            protein_segs, na_segs = _detect_segments(input_path)
+
+            if protein_segs:
+                _run_complex(
+                    input_path, output_final,
+                    mode_na, mode_prot,
+                    model_martini2aa, model_all2martini,
+                    device,
+                    weights_dir=weights_dir,
+                    mode_disorder=mode_disorder,
+                )
+            else:
+                if mode_disorder:
+                    _run_na_disorder(
+                        input_path, output_final,
+                        mode_na, model_martini2aa, model_all2martini,
+                    )
+                else:
+                    _run_na_only(
+                        input_path, output_final, output_cg,
+                        mode_na, model_martini2aa, model_all2martini,
+                    )
+
+            # ── Post-processing: energy minimisation ─────────────────────────
+            if minimize and os.path.exists(output_final):
+                is_complex = bool(protein_segs and na_segs)
+                _run_minimize(output_final, mode_disorder=mode_disorder, is_complex=is_complex)
+
+            # ── Fix resnames: use original input as ground truth ──────────────
+            if os.path.exists(output_final):
+                _apply_input_resnames(output_final, input_path)
+
+        except Exception:
+            print(traceback.format_exc())
+
+    print("=" * 30)
+    print(f"Total cost: {round(time.time() - start_time, 3)}s")
+    print("=" * 30)
+
+
+def _run_na_only(input_path, output_path, output_cg, mode_na, model_martini2aa, model_all2martini):
+    """Run ribocg2all pipeline on a pure RNA/DNA input."""
+    if mode_na != "martini":
+        martini_info, _ = model_all2martini.inference(input_path, output_cg, batch=1)
+        model_martini2aa.inference_from_martini(martini_info, output_path)
+    else:
+        model_martini2aa.inference_from_file(input_path, output_path)
+
+
+def _run_na_disorder(input_path, output_path, mode_na, model_martini2aa, model_all2martini):
+    """Disorder mode: process each NA chain independently, one at a time."""
+    parts: list[str] = []
+    # PDB chain ID is 1 char; cycle A-Z for >26 chains.
+    # Lowercase letters and digits are excluded because psfgen only accepts
+    # uppercase-letter segment IDs.  Each per-chain file is single-chain so
+    # reusing a letter across different temp files is harmless.
+    _CHAIN_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    def _detect_chains(path: str) -> tuple[list[list], str]:
+        """Detect per-chain NA atom lists from a PDB file.
+
+        Priority:
+          1. SEGID (cols 73-76) — if multiple unique values exist
+          2. col-22 chain letter — if multiple unique values exist
+          3. TER records between NA atom blocks
+          4. Resid restart (resid[n+1] < resid[n] − 5, i.e. numbering resets)
+        The method that yields the most groups wins.
+        """
+        by_segid: dict[str, list] = {}
+        by_col22: dict[str, list] = {}
+        ter_groups: list[list] = []
+        cur: list = []
+        prev_resid: int | None = None
+
+        with open(path) as fh:
+            for raw in fh:
+                if raw.startswith("TER"):
+                    if cur:
+                        ter_groups.append(cur)
+                        cur = []
+                        prev_resid = None
+                    continue
+                if not raw.startswith(("ATOM  ", "HETATM")) or len(raw) < 54:
+                    continue
+                if raw[17:20].strip() not in _NA_RESNAMES:
+                    continue
+                col22 = raw[21].strip() or "A"
+                segid = raw[72:76].strip() if len(raw) > 72 else ""
+                try:
+                    aname = raw[12:16].strip()
+                    resid = int(raw[22:26])
+                    x, y, z = float(raw[30:38]), float(raw[38:46]), float(raw[46:54])
+                except ValueError:
+                    continue
+                rec = (aname, raw[17:20].strip(), resid, x, y, z)
+                by_segid.setdefault(segid or col22, []).append(rec)
+                by_col22.setdefault(col22, []).append(rec)
+                # Resid restart → implicit chain break (no TER in file)
+                if prev_resid is not None and resid < prev_resid - 5:
+                    if cur:
+                        ter_groups.append(cur)
+                        cur = []
+                cur.append(rec)
+                prev_resid = resid
+
+        if cur:
+            ter_groups.append(cur)
+
+        print(f"  [diag] col-22 unique values : {sorted(by_col22.keys())}")
+        print(f"  [diag] SEGID unique values  : {sorted(by_segid.keys())}")
+        print(f"  [diag] TER/resid groups     : {len(ter_groups)}")
+
+        # Pick whichever method gives the most chains
+        best: tuple[list[list], str] = max(
+            (list(by_segid.values()), "SEGID (cols 73-76)"),
+            (list(by_col22.values()), "col-22 chain letter"),
+            (ter_groups,              "TER/resid-restart"),
+            key=lambda t: len(t[0]),
+        )
+        return best
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # ── Step 1: detect chains ─────────────────────────────────────────────
+        chain_groups, method = _detect_chains(input_path)
+        n_chains = len(chain_groups)
+        print(f"  Disorder mode: {n_chains} chain(s) via {method}")
+
+        # ── Step 2 & 3: write per-chain PDB and run model ─────────────────────
+        # Use integer index for filenames; cycle _CHAIN_CHARS for the 1-char
+        # chain ID written inside each single-chain PDB (>26 chains are fine).
+        for i, atoms in enumerate(chain_groups):
+            letter = _CHAIN_CHARS[i % len(_CHAIN_CHARS)]
+            c_in  = os.path.join(tmpdir, f"{i}_in.pdb")
+            c_out = os.path.join(tmpdir, f"{i}_out.pdb")
+            c_cg  = os.path.join(tmpdir, f"{i}_cg.pdb")
+
+            with open(c_in, "w") as fout:
+                for serial, (aname, resname, resid, x, y, z) in enumerate(atoms, 1):
+                    fout.write(
+                        "ATOM  {s:5d} {n:<4s} {r:>3s} {c:1s}{rid:4d}    "
+                        "{x}{y}{z}  1.00  0.00\n".format(
+                            s=serial, n=aname, r=resname, c=letter, rid=resid,
+                            x=_fmt_coord(x), y=_fmt_coord(y), z=_fmt_coord(z),
+                        )
+                    )
+                fout.write("END\n")
+            print(f"    Chain {i} (letter={letter}): {len(atoms)} atoms")
+
+            if mode_na != "martini":
+                martini_info, _ = model_all2martini.inference(c_in, c_cg, batch=1)
+                model_martini2aa.inference_from_martini(martini_info, c_out)
+            else:
+                model_martini2aa.inference_from_file(c_in, c_out)
+
+            if os.path.exists(c_out):
+                parts.append(c_out)
+                print(f"    Chain {i}: output OK")
+            else:
+                print(f"    Chain {i}: WARNING — no output produced")
+
+        # ── Step 4: merge all per-chain outputs ───────────────────────────────
+        if not parts:
+            print("  Warning: disorder mode produced no output.")
+        elif len(parts) == 1:
+            shutil.copy(parts[0], output_path)
+        else:
+            merge_pdb(parts, output_path)
+            print(f"  Merged {len(parts)} chains → {output_path}")
+
+
+def _run_complex(input_path, output_path, mode_na, mode_prot, model_martini2aa, model_all2martini, device, weights_dir=None, mode_disorder=False):
+    """Run ribocg2all (NA) + cg2all (protein) and merge outputs."""
+    # Classify atoms by residue name using a numpy boolean mask.
+    # Avoid select_atoms("resname X Y Z …") because MDAnalysis selection
+    # parsing can silently mis-handle long lists or single-character names
+    # (e.g. "A", "G", "C", "U") in some versions.
+    _u = mda.Universe(input_path)
+    _rn_array = _u.atoms.resnames          # numpy array of resname strings
+    _na_mask  = np.array([rn in _NA_RESNAMES for rn in _rn_array])
+    _na_atoms   = _u.atoms[_na_mask]
+    _prot_atoms = _u.atoms[~_na_mask]
+    has_na   = len(_na_atoms)   > 0
+    has_prot = len(_prot_atoms) > 0
+
+    _all_rnames = sorted(set(_rn_array.tolist()))
+    print(f"  All resnames in file   : {_all_rnames}")
+    print(f"  Detected NA atoms      : {len(_na_atoms)}")
+    print(f"  Detected protein atoms : {len(_prot_atoms)}")
+
+    prot_result = None
+    na_result   = None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # Write split PDB files while the universe is still open (positions in memory)
+        na_input   = os.path.join(tmpdir, "na_input.pdb")
+        prot_input = os.path.join(tmpdir, "prot_input.pdb")
+        if has_na:
+            _write_atoms_pdb(_na_atoms, na_input)
+        if has_prot:
+            _write_atoms_pdb(_prot_atoms, prot_input)
+        _u.trajectory.close()
+
+        # ── Nucleic-acid part (ribocg2all) ───────────────────────────────────
+        if has_na:
+            na_output = os.path.join(tmpdir, "na_output.pdb")
+            na_cg     = os.path.join(tmpdir, "na_cg.pdb")
+            try:
+                if mode_disorder:
+                    # Pass the original CG PDB (which has SEGID R000/R001/... in
+                    # cols 73-76) so _run_na_disorder can split chains by SEGID.
+                    # na_input was written by _write_atoms_pdb which strips SEGID,
+                    # causing all chains to collapse to col-22 = 'X'.
+                    _run_na_disorder(input_path, na_output, mode_na, model_martini2aa, model_all2martini)
+                else:
+                    _run_na_only(na_input, na_output, na_cg, mode_na, model_martini2aa, model_all2martini)
+                if os.path.exists(na_output):
+                    na_result = na_output
+                else:
+                    print("  Warning: NA backmapping produced no output.")
+            except Exception:
+                print("  [ribocg2all] NA processing error:")
+                print(traceback.format_exc())
+
+        # ── Protein part (cg2all) ─────────────────────────────────────────────
+        if has_prot:
+            prot_ready  = os.path.join(tmpdir, "prot_ready.pdb")
+            prot_output = os.path.join(tmpdir, "prot_output.pdb")
+            # prot_input was already written above (before trajectory.close())
+            # Rename CG beads to the name cg2all expects (CA for single-bead models)
+            _rename_protein_beads(prot_input, prot_ready, mode_prot)
+            # cg2all uses DGL which requires a CUDA build for GPU inference.
+            # CPU-only DGL (default) always runs on CPU regardless of --device.
+            cg2all_device = "cpu" if (device == "mps" or device.startswith("cuda")) else device
+            # Resolve canonical model type name for checkpoint filename
+            canonical_prot = _CG2ALL_MODEL_ALIASES.get(mode_prot, mode_prot)
+            cg2all_ckpt_fn = None
+            if weights_dir is not None:
+                cg2all_ckpt_fn = str(weights_dir / "cg2all" / f"{canonical_prot}.ckpt")
+            try:
+                cg2all_run_convert(
+                    in_pdb_fn=prot_ready,
+                    out_fn=prot_output,
+                    cg_model=mode_prot,
+                    device=cg2all_device,
+                    ckpt_fn=cg2all_ckpt_fn,
+                )
+                if os.path.exists(prot_output):
+                    prot_result = prot_output
+                else:
+                    print("  Warning: protein backmapping produced no output.")
+            except Exception:
+                print("  [cg2all] Protein processing error:")
+                print(traceback.format_exc())
+
+        # ── Merge: protein first, then NA ────────────────────────────────────
+        parts = [p for p in [prot_result, na_result] if p is not None]
+
+        if len(parts) == 0:
+            print("  Warning: no output produced.")
+        elif len(parts) == 1:
+            shutil.copy(parts[0], output_path)
+        else:
+            merge_pdb(parts, output_path)
+            print(f"  Merged {len(parts)} parts → {output_path}")
+
+
+def _rename_protein_beads(input_pdb: str, output_pdb: str, mode_prot: str) -> None:
+    """Rename CG bead atoms in a protein PDB so cg2all can read them.
+
+    ``mode_prot`` is a cg2all model alias (e.g. ``"CalphaBasedModel"``,
+    ``"CA"``, ``"Martini"``).  The canonical model type is resolved via
+    ``_CG2ALL_MODEL_ALIASES`` so that short aliases work too.
+
+    * ``CalphaBasedModel`` / ``ResidueBasedModel`` — single-bead models that
+      require the bead to be named ``CA``.  Rename every atom accordingly.
+    * All other models (Martini, BackboneModel, …) — multi-bead; keep the
+      existing atom names unchanged.
+    """
+    canonical = _CG2ALL_MODEL_ALIASES.get(mode_prot, mode_prot)
+    if canonical not in _SINGLE_BEAD_CA_MODELS:
+        shutil.copy(input_pdb, output_pdb)
+        return
+
+    u = mda.Universe(input_pdb)
+    try:
+        for atom in u.atoms:
+            atom.name = "CA"
+        _write_atoms_pdb(u.atoms, output_pdb)
+    finally:
+        u.trajectory.close()
+
+
+# Position restraints applied during post-backmapping minimisation:
+#   - Protein backbone  : N, CA, C, O  (protein-only, explicit)
+#   - NA sugar pucker   : ribose/deoxyribose ring atoms C1', C2', C3', C4', O4'
+#   - NA phosphate      : P
+_DEFAULT_CONSTRAIN = (
+    "(protein and name N CA C O) or (nucleic and name C1' C2' C3' C4' O4' P)"
+)
+
+# Disorder-mode restraints: many short, loosely-defined chains, so only the
+# coarsest anchors are held —
+#   - protein : CA
+#   - NA      : P
+_DISORDER_CONSTRAIN = "(protein and name CA) or (nucleic and name P)"
+
+# First side-chain atom (orientation anchor), restrained more weakly than the
+# backbone so the attachment point is held while the rest of the side chain
+# relaxes:
+#   - protein         : CB
+#   - NA purine (A/G) : N9   (glycosidic N)
+#   - NA pyrimidine   : N1   (glycosidic N)
+_DEFAULT_CONSTRAIN_SC = (
+    "(protein and name CB) or "
+    "(resname ADE GUA A G DA DG and name N9) or "
+    "(resname CYT URA THY C U T DC DT and name N1)"
+)
+
+
+def _run_minimize(pdb_path: str, mode_disorder: bool = False, is_complex: bool = False) -> None:
+    """Build PSF + energy-minimise *pdb_path* in-place (PSF mode, protein+NA).
+
+    Steps:  1000 when mode_disorder=True (many short chains),
+            100 otherwise (complex or simple single-chain).
+
+    Constrained atoms (harmonic restraints, k = 1000 kcal/mol/Å² for both):
+      mode_disorder=True:
+        - Protein CA
+        - NA phosphate (P)
+      mode_disorder=False:
+        - Protein backbone  (N, CA, C, O)
+        - NA sugar pucker   (C1', C2', C3', C4', O4')
+        - NA phosphate      (P)
+
+    First side-chain atom (weaker anchor, k = 100 kcal/mol/Å², non-disorder only):
+      - Protein           (CB)
+      - NA glycosidic N   (N9 purine / N1 pyrimidine)
+
+    Writes ``<stem>.psf`` alongside the output PDB.  Failures are warnings
+    and never abort the backmapping pipeline.
+    """
+    if mode_disorder:
+        max_iterations = 1000
+        report_freq    = 100
+    else:
+        max_iterations = 100
+        report_freq    = 20
+    from .minimize import run_minimization, _generate_psf
+
+    param_files = [p for p in _PARAM_FILES if os.path.exists(p)]
+    if not param_files:
+        print("  Warning: no CHARMM parameter files found — skipping minimisation.")
+        return
+
+    psf_path = str(Path(pdb_path).with_suffix(".psf"))
+
+    # ── Step 1: build PSF + psfgen-sorted PDB ────────────────────────────────
+    print("  Building PSF...")
+    sorted_tmp = pdb_path + ".psftmp"
+    try:
+        _generate_psf(pdb_path, psf_path, pdb_out=sorted_tmp)
+        os.replace(sorted_tmp, pdb_path)
+        print(f"  PSF saved  → {psf_path}")
+    except Exception:
+        print("  Warning: PSF generation failed — skipping minimisation.")
+        print(traceback.format_exc())
+        if os.path.exists(sorted_tmp):
+            os.remove(sorted_tmp)
+        return
+
+    # ── Step 2: energy minimisation ──────────────────────────────────────────
+    schedule = "disorder" if mode_disorder else ("complex" if is_complex else "simple")
+    print(f"  Minimising (schedule={schedule}, max_iter={max_iterations}, report_freq={report_freq}, constrain: "
+          + ("CA + P" if mode_disorder else "backbone + sugar pucker + side-chain anchor") + ")...")
+    try:
+        run_minimization(
+            input_pdb=pdb_path,
+            output_pdb=pdb_path,
+            psf_file=psf_path,
+            param_files=param_files,
+            constrain_selection=_DISORDER_CONSTRAIN if mode_disorder else _DEFAULT_CONSTRAIN,
+            force_constant=1000.0,
+            extra_constrain_selection=None if mode_disorder else _DEFAULT_CONSTRAIN_SC,
+            extra_force_constant=100.0,
+            max_iterations=max_iterations,
+            tolerance=10.0,
+            report_freq=report_freq,
+        )
+    except Exception:
+        print("  Warning: minimisation failed, keeping unminimised structure.")
+        print(traceback.format_exc())
+
+
+def main():
+    args = get_parameter()
+    run_backmapping(
+        input=args["input"],
+        output=args["output"],
+        mode_na=args["mode_na"],
+        mode_prot=args["mode_prot"],
+        weights=args["weights"],
+        mode_disorder=args["mode_disorder"],
+        minimize=args["minimize"],
+    )
+
+
+if __name__ == "__main__":
+    main()

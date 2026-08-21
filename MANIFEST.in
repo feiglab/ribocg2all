@@ -1,0 +1,4 @@
+include ribocg2all/top_all36_na.rtf
+include psfgen_src/*.c
+include psfgen_src/*.h
+recursive-include psfgen_src *.c *.h
