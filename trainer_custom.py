@@ -132,6 +132,8 @@ def main():
     model     = DiT_FM(**cfg.model_kwargs).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=1e-5)
+    if args.amp and not str(device).startswith("cuda"):
+        raise SystemExit("--amp requires a CUDA device (got --device %s)" % device)
     scaler    = torch.cuda.amp.GradScaler() if args.amp else None
 
     val_loss_best = float("inf")

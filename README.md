@@ -41,7 +41,7 @@ pip install -e .
 2. Run inference with CLI
 ```bash
 # Inference
-ribocg2all --input "..." --output "..." --mode_na "..." --mode_prot "..." --mode_disorder --weights "..." --minimize
+ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." --mode_disorder --weights "..." --minimize
 ```
 ```bash
  --input INPUT         Input CG PDB file or directory
@@ -60,20 +60,30 @@ ribocg2all --input "..." --output "..." --mode_na "..." --mode_prot "..." --mode
   --mode_disorder       Disorder mode for nucleic acids (default: False). When enabled, each chain is processed independently instead
                         of being concatenated into a single sequence. Same-length chains are batched in one forward pass; chains of
                         different lengths are processed one at a time.
-  --minimize            Run CHARMM energy minimisation after backmapping (default: disabled). Steps: 500 (disorder) / 100 (other).
+  --minimize            Run CHARMM energy minimisation after backmapping (default: disabled). Steps: 1000 (disorder) / 100 (other).
 ```
+**Example** — `example/` contains the same DNA structure (PDB 8TAA) in every supported CG style:
+```bash
+ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com --minimize
+# other styles: 8TAA_c4p.pdb (c4p), 8TAA_c3p.pdb (c3p), 8TAA_p.pdb (p),
+#               8TAA_pc4pn.pdb (pc4pn), 8TAA_martini.pdb (martini)
+# --minimize runs CHARMM energy minimisation (recommended; also writes a .psf).
+#   Drop it to get the raw backmapped structure.
+```
+On first use the model weights for the chosen mode are downloaded automatically (~0.5–1.4 GB per file) to `~/.ribocg2all/weights`.
+
 3. Run inference with python package
  ```python
 from ribocg2all import run_backmapping
 
 run_backmapping(
-    input="input.pdb",         # input path
+    input="example/8TAA_com.pdb",  # input path
     output="output/",          # output path
     mode_na="com",             # NA mode：martini, com, c4p, pc4pn, p, c3p
     mode_prot="ResidueBasedModel",  # prot mode: based on CG2All
     weights=None,              # weight path（~/.ribocg2all/weights）
     mode_disorder=False,       # disorder mode
-    minimize=False,            # CHARMM energy minimisation
+    minimize=True,             # CHARMM energy minimisation (recommended)
 )
 ```
 ## Custom Training
@@ -109,6 +119,7 @@ All arguments:
 Notes:
 - `--pdb-dir` must contain the PDB files directly (not recursively in subfolders).
 - Every residue must contain an atom literally named `--atom-name`; a PDB where a residue is missing that atom is skipped (with a printed warning), not fatal to the whole run.
+- `--device` accepts `cuda`, `mps` (Apple silicon) or `cpu`. `--amp` is CUDA-only.
 - The dataset is split automatically 90% / 10% into train/valid (fixed seed) — no manual splitting or source-ratio weighting needed.
 
 ## Citing

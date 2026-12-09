@@ -77,7 +77,11 @@ setup(
     packages=find_packages(exclude=["psfgen_src*"]),
     ext_modules=[psfgen_ext],
     install_requires=[
-        "torch>=2.0",
+        # dgl 2.2 (latest on PyPI) ships graphbolt only for torch <= 2.3.0;
+        # a newer torch makes `import dgl` fail. torchdata must match torch.
+        "torch==2.3.0",
+        "torchdata==0.8.0",
+        "pydantic>=2.0",  # required by dgl.graphbolt, not declared by dgl
         "MDAnalysis>=2.0",
         "numpy>=1.23,<2.0",
         "scipy>=1.9",
