@@ -336,7 +336,7 @@ def get_parameter():
     parser.add_argument("--minimize", action="store_true", dest="minimize",
                         default=False,
                         help="Run CHARMM energy minimisation after backmapping (default: disabled). "
-                             "Steps: 500 (disorder) / 100 (complex) / 100 (simple protein or NA).")
+                             "Steps: 1000 (disorder) / 100 (complex) / 100 (simple protein or NA).")
 
     args = parser.parse_args()
     return {
@@ -385,10 +385,10 @@ def run_backmapping(
         concatenated into one long sequence.  Chains are processed one at a
         time.  Default: *False*.
     minimize:
-        When *True* (default), run CHARMM energy minimisation (PSF mode,
-        500 L-BFGS steps) on the merged all-atom output using the bundled
-        ``par_all36_na.prm`` / ``par_all36_prot.prm`` parameter files.
-        Pass *False* or ``--no-minimize`` to skip.
+        When *True*, run CHARMM energy minimisation (PSF mode, 1000
+        L-BFGS steps in disorder mode, 100 otherwise) on the merged all-atom
+        output using the bundled ``par_all36_na.prm`` / ``par_all36_prot.prm``
+        parameter files. Default: *False* (CLI: pass ``--minimize`` to enable).
 
     Examples
     --------
