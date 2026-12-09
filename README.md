@@ -64,10 +64,11 @@ ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." -
 ```
 **Example** — `example/` contains the same DNA structure (PDB 8TAA) in every supported CG style:
 ```bash
-ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com
+ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com --minimize
 # other styles: 8TAA_c4p.pdb (c4p), 8TAA_c3p.pdb (c3p), 8TAA_p.pdb (p),
 #               8TAA_pc4pn.pdb (pc4pn), 8TAA_martini.pdb (martini)
-# add --minimize for CHARMM energy minimisation (also writes a .psf)
+# --minimize runs CHARMM energy minimisation (recommended; also writes a .psf).
+#   Drop it to get the raw backmapped structure.
 ```
 On first use the model weights for the chosen mode are downloaded automatically (~0.5–1.4 GB per file) to `~/.ribocg2all/weights`.
 
@@ -82,7 +83,7 @@ run_backmapping(
     mode_prot="ResidueBasedModel",  # prot mode: based on CG2All
     weights=None,              # weight path（~/.ribocg2all/weights）
     mode_disorder=False,       # disorder mode
-    minimize=False,            # CHARMM energy minimisation
+    minimize=True,             # CHARMM energy minimisation (recommended)
 )
 ```
 ## Custom Training
