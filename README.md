@@ -26,7 +26,7 @@ git clone https://github.com/feiglab/ribocg2all.git
 cd ribocg2all
 conda create --name ribocg2all python=3.10
 conda activate ribocg2all
-pip install -e .
+pip install -e .   # (or: pip install .)
 ```
 
 **macOS (Apple M-chip, arm64)**
@@ -36,7 +36,7 @@ conda create --name ribocg2all python=3.10
 conda activate ribocg2all
 # openmm and pdbfixer must be installed via conda on arm64
 conda install -c conda-forge openmm pdbfixer
-pip install -e .
+pip install -e .   # (or: pip install .)
 ```
 2. Run inference with CLI
 ```bash
