@@ -49,3 +49,4 @@ exclude = ["psfgen_src*"]
 
 [tool.setuptools.package-data]
 ribocg2all = ["*.rtf", "*.prm"]
+cg2all = ["data/*"]

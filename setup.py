@@ -100,6 +100,7 @@ setup(
     ],
     package_data={
         "ribocg2all": ["top_all36_na.rtf"],
+        "cg2all": ["data/*"],
     },
     include_package_data=True,
 )
