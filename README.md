@@ -19,7 +19,9 @@ Pull this repository
 ```bash
 git clone https://github.com/feiglab/ribocg2all.git
 ```
-1. If you just want to run the script, please install require package.
+1. If you just want to run the script, please install require package. Python 3.10 and 3.12 are supported; pick one.
+
+### Python 3.10
 
 **Linux (x86_64)**
 ```bash
@@ -38,6 +40,27 @@ conda activate ribocg2all
 conda install -c conda-forge openmm pdbfixer
 pip install -e .   # (or: pip install .)
 ```
+
+### Python 3.12
+
+**Linux (x86_64)**
+```bash
+cd ribocg2all
+conda create --name ribocg2all_py312 python=3.12
+conda activate ribocg2all_py312
+pip install -e .   # (or: pip install .)
+```
+
+**macOS (Apple M-chip, arm64)**
+```bash
+cd ribocg2all
+conda create --name ribocg2all_py312 python=3.12
+conda activate ribocg2all_py312
+# openmm and pdbfixer must be installed via conda on arm64
+conda install -c conda-forge openmm pdbfixer
+pip install -e .   # (or: pip install .)
+```
+
 2. Run inference with CLI
 ```bash
 # Inference
