@@ -1,5 +1,7 @@
 from setuptools import setup, find_packages
 from setuptools.extension import Extension
+import ctypes
+import re
 import subprocess
 import sys
 import pathlib
@@ -48,6 +50,34 @@ if _dgl_cuda_tag:
             "--find-links", _url, "--upgrade",
         ])
 
+# ---------------------------------------------------------------------------
+# The OpenMM >= 8.4 Linux wheels need GLIBCXX_3.4.29 (GCC 11). Older systems
+# such as RHEL 8 fail at import time, and pip cannot detect this by itself.
+# ---------------------------------------------------------------------------
+def _max_glibcxx():
+    """Newest GLIBCXX_3.4.x in the libstdc++ this Python loads (None if unknown)."""
+    try:
+        ctypes.CDLL("libstdc++.so.6")
+        with open("/proc/self/maps") as fh:
+            path = next(line.split()[-1] for line in fh if "libstdc++" in line)
+        data = pathlib.Path(path).read_bytes()
+    except (OSError, StopIteration):
+        return None
+    versions = [int(x) for x in re.findall(rb"GLIBCXX_3\.4\.(\d+)", data)]
+    return max(versions, default=None)
+
+
+def _openmm_requirement() -> str:
+    if not sys.platform.startswith("linux"):
+        return "openmm>=8.0"
+    found = _max_glibcxx()
+    if found is not None and found >= 29:
+        return "openmm>=8.0"
+    print(f"[ribocg2all] Old or unknown libstdc++ (GLIBCXX_3.4.{found}); "
+          "requiring openmm<8.4")
+    return "openmm>=8.0,<8.4"
+
+
 psfgen_sources = [
     "./psfgen_src/charmm_file.c",
     "./psfgen_src/charmm_parse_topo_defs.c",
@@ -94,9 +124,10 @@ setup(
         "gdown>=4.6.0",
         "mrcfile>=1.4.0",
         "e3nn>0.3.3",
-        "openmm>=8.0",   # arm64 macOS: conda install -c conda-forge openmm pdbfixer
+        _openmm_requirement(),  # arm64 macOS: conda install -c conda-forge openmm pdbfixer
         "pdbfixer>=1.9", # arm64 macOS: conda install -c conda-forge openmm pdbfixer
-        # se3-transformer is not on PyPI — included via git URL in pyproject.toml
+        # se3-transformer is not on PyPI
+        "se3-transformer @ git+https://github.com/huhlim/SE3Transformer.git",
     ],
     package_data={
         "ribocg2all": ["top_all36_na.rtf"],

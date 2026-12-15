@@ -198,7 +198,7 @@ def run_convert(
         )
     else:
         loader = dgl.dataloading.GraphDataLoader(
-            input_s, batch_size=1, num_workers=1, shuffle=False
+            input_s, batch_size=1, num_workers=0, shuffle=False
         )
     timing["loading_input"] = time.time() - timing["loading_input"]
 
