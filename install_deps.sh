@@ -26,10 +26,30 @@ case "$pyver" in
     *) die "Python $pyver is not supported; create an environment with 3.10 or 3.12" ;;
 esac
 
-# Fail before the large downloads if the tools for compiling dgl are missing.
-for tool in git g++ make; do
-    command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required to compile dgl"
-done
+# git, make and a C++ compiler are needed to compile dgl. Install the missing
+# ones into the conda environment (no root needed), before the large downloads.
+missing=()
+command -v git  >/dev/null 2>&1 || missing+=(git)
+command -v make >/dev/null 2>&1 || missing+=(make)
+if ! command -v g++ >/dev/null 2>&1; then
+    # macOS takes its compiler from Apple, which conda cannot install.
+    [ "$(uname -s)" = Linux ] || die "no C++ compiler; run 'xcode-select --install' first"
+    missing+=(gcc gxx)
+fi
+if [ ${#missing[@]} -gt 0 ]; then
+    prefix=$(python -c 'import sys; print(sys.prefix)')
+    conda=${CONDA_EXE:-conda}
+    if [ ! -d "$prefix/conda-meta" ] || ! command -v "$conda" >/dev/null 2>&1; then
+        die "missing ${missing[*]}; not a conda environment, so install them yourself"
+    fi
+    echo "[ribocg2all] Installing ${missing[*]} with conda"
+    "$conda" install -y -p "$prefix" --freeze-installed -c conda-forge "${missing[@]}"
+    # The environment's bin is first on PATH (see setup.py).
+    hash -r
+    for tool in git make g++; do
+        command -v "$tool" >/dev/null 2>&1 || die "'$tool' is still missing after conda install"
+    done
+fi
 
 # BUILD_TORCH and BUILD_SPARSE are the parts that link against torch. A CUDA
 # build of torch makes their CMake step require the CUDA toolkit. ribocg2all uses
