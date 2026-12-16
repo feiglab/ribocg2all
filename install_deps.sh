@@ -31,7 +31,10 @@ for tool in git g++ make; do
     command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required to compile dgl"
 done
 
-DGL_CMAKE_ARGS="-DBUILD_GRAPHBOLT=OFF -DUSE_LIBXSMM=OFF"
+# BUILD_TORCH and BUILD_SPARSE are the parts that link against torch. A CUDA
+# build of torch makes their CMake step require the CUDA toolkit. ribocg2all uses
+# neither: DGL runs without the tensoradapter plugin, only its allocator differs.
+DGL_CMAKE_ARGS="-DBUILD_GRAPHBOLT=OFF -DUSE_LIBXSMM=OFF -DBUILD_TORCH=OFF -DBUILD_SPARSE=OFF"
 
 # The cu128 index is for Linux; macOS takes torch from PyPI.
 if [ "$(uname -s)" = Linux ]; then
