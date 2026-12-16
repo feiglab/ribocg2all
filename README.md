@@ -21,6 +21,8 @@ git clone https://github.com/feiglab/ribocg2all.git
 ```
 1. If you just want to run the script, please install require package. Python 3.10 and 3.12 are supported; pick one.
 
+`pip install -v .` installs torch 2.7.1 (CUDA 12.8 on Linux) and compiles dgl from source, because the prebuilt dgl wheels do not support Blackwell GPUs such as the RTX 50 series. It needs `git`, `g++` and `make` (on macOS, the Xcode command line tools), and the first install takes much longer than usual (`-v` shows the progress). dgl is built in `~/.ribocg2all/dgl` unless `DGL_SRC` is set.
+
 ### Python 3.10
 
 **Linux (x86_64)**
@@ -28,7 +30,7 @@ git clone https://github.com/feiglab/ribocg2all.git
 cd ribocg2all
 conda create --name ribocg2all python=3.10
 conda activate ribocg2all
-pip install -e .   # (or: pip install .)
+pip install -v .
 ```
 
 **macOS (Apple M-chip, arm64)**
@@ -38,7 +40,7 @@ conda create --name ribocg2all python=3.10
 conda activate ribocg2all
 # openmm and pdbfixer must be installed via conda on arm64
 conda install -c conda-forge openmm pdbfixer
-pip install -e .   # (or: pip install .)
+pip install -v .
 ```
 
 ### Python 3.12
@@ -48,7 +50,7 @@ pip install -e .   # (or: pip install .)
 cd ribocg2all
 conda create --name ribocg2all_py312 python=3.12
 conda activate ribocg2all_py312
-pip install -e .   # (or: pip install .)
+pip install -v .
 ```
 
 **macOS (Apple M-chip, arm64)**
@@ -58,7 +60,7 @@ conda create --name ribocg2all_py312 python=3.12
 conda activate ribocg2all_py312
 # openmm and pdbfixer must be installed via conda on arm64
 conda install -c conda-forge openmm pdbfixer
-pip install -e .   # (or: pip install .)
+pip install -v .
 ```
 
 2. Run inference with CLI
@@ -92,6 +94,10 @@ ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com --mi
 #               8TAA_pc4pn.pdb (pc4pn), 8TAA_martini.pdb (martini)
 # --minimize runs CHARMM energy minimisation (recommended; also writes a .psf).
 #   Drop it to get the raw backmapped structure.
+```
+Protein–nucleic acid complex with disordered chains (`--mode_disorder`):
+```bash
+ribocg2all --input example/cocomo2_0.pdb --output_path output/ --mode_na p --mode_prot CA --mode_disorder --minimize
 ```
 On first use the model weights for the chosen mode are downloaded automatically (~0.5–1.4 GB per file) to `~/.ribocg2all/weights`.
 
