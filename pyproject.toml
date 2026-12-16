@@ -1,21 +1,13 @@
 [build-system]
-requires = ["setuptools>=42", "wheel", "tomli>=1.2; python_version<'3.11'"]
+requires = ["setuptools>=42", "wheel"]
 build-backend = "setuptools.build_meta"
-
-# ---------------------------------------------------------------------------
-# ribocg2all project settings
-# ---------------------------------------------------------------------------
-[tool.ribocg2all]
-# Set dgl_cuda to install the CUDA-enabled DGL during `pip install -e .`
-# Options: "cu118" | "cu121" | "cu124" | "" (empty = CPU-only, default)
-dgl_cuda = ""
 
 [project]
 name = "ribocg2all"
 version = "0.1.0"
 description = "Coarse-grained to all-atom backmapping for nucleic acids (RNA/DNA) and proteins"
 requires-python = ">=3.9"
-# Dependencies are in setup.py: the openmm version depends on the system.
+# Dependencies are installed by setup.py through install_deps.sh.
 dynamic = ["dependencies"]
 
 [project.scripts]

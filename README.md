@@ -21,6 +21,8 @@ git clone https://github.com/feiglab/ribocg2all.git
 ```
 1. If you just want to run the script, please install require package. Python 3.10 and 3.12 are supported; pick one.
 
+`pip install .` installs torch 2.7.1 (CUDA 12.8 on Linux) and compiles dgl from source, because the prebuilt dgl wheels do not support Blackwell GPUs such as the RTX 50 series. It needs `git`, `g++` and `make` (on macOS, the Xcode command line tools), and the first install takes much longer than usual; add `-v` to see the progress. dgl is built in `~/.ribocg2all/dgl` unless `DGL_SRC` is set.
+
 ### Python 3.10
 
 **Linux (x86_64)**
