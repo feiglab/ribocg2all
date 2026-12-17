@@ -15,9 +15,7 @@ ribocg2all is a method for backmapping RNA/DNA structures — and protein–nucl
 For protein–nucleic acid complexes, ribocg2all integrates with [cg2all](https://github.com/huhlim/cg2all) ([cg2all_pyg](https://github.com/ding-oh/cg2all-pyg)) to handle the protein component, enabling end-to-end backmapping of mixed systems in a single command.
 
 ## How to use?
-1. Install the package into a fresh Python environment (3.10 to 3.13). Pick your system:
-
-**Linux (x86_64 / aarch64, glibc 2.28 or newer)**
+1. Install the package into a fresh Python environment (3.10 to 3.13). The same commands work on Linux (x86_64 / aarch64, glibc 2.28 or newer) and macOS (Apple silicon):
 ```bash
 git clone https://github.com/feiglab/ribocg2all.git
 cd ribocg2all
@@ -26,21 +24,11 @@ conda activate ribocg2all
 pip install -v .
 ```
 
-**macOS (Apple silicon: M1/M2/M3/M4)**
-```bash
-xcode-select --install            # C compiler (skip if already installed)
-git clone https://github.com/feiglab/ribocg2all.git
-cd ribocg2all
-conda create --name ribocg2all python=3.12   # use a native arm64 conda, e.g. Miniforge
-conda activate ribocg2all
-pip install -v .
-```
-
 Notes
 - A C compiler is needed to build the bundled psfgen extension. If none is found, the install runs `conda install -c conda-forge c-compiler` for you (inside a conda environment), otherwise it stops with instructions. On Linux with glibc older than 2.28 it stops with a message, which conda cannot fix. `git` is not needed to install. `-v` shows the progress of the large downloads.
 - The installer picks the matching torch and dependency versions for your Python version and platform; it does not install Python itself.
 - Linux x86_64: torch is the CUDA 12.8 build, which supports current NVIDIA GPUs including Blackwell (RTX 50 series).
-- macOS: the nucleic-acid models use the Apple GPU (MPS) automatically; the protein part (cg2all) runs on the CPU. On macOS, do not `conda install` numpy, scipy or openmm into the same environment: conda's copies load a second OpenMP runtime next to torch's and the program aborts with `OMP: Error #15`. Intel Macs are not supported (PyTorch 2.7 has no wheel for them).
+- macOS: use a native arm64 conda (e.g. Miniforge). The nucleic-acid models use the Apple GPU (MPS) automatically; the protein part (cg2all) runs on the CPU. On macOS, do not `conda install` numpy, scipy or openmm into the same environment: conda's copies load a second OpenMP runtime next to torch's and the program aborts with `OMP: Error #15`. Intel Macs are not supported (PyTorch 2.7 has no wheel for them).
 - DGL and SE3Transformer are no longer required: the bundled cg2all uses the PyTorch Geometric port [cg2all_pyg](https://github.com/ding-oh/cg2all-pyg) (Apache-2.0, see `cg2all/LICENSE`).
 
 **Requirements**
@@ -57,13 +45,6 @@ Notes
 ```bash
 ribocg2all --help
 python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.backends.mps.is_available())"
-```
-
-**Uninstall**
-```bash
-pip uninstall ribocg2all
-# or remove the whole environment
-conda deactivate && conda remove --name ribocg2all --all
 ```
 
 2. Run inference with CLI
