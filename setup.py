@@ -1,8 +1,13 @@
 from setuptools import setup, find_packages
+from setuptools.command.build_ext import build_ext as _build_ext
 from setuptools.extension import Extension
 import ctypes
+import glob
+import os
 import platform
 import re
+import shutil
+import subprocess
 import sys
 import pathlib
 
@@ -76,7 +81,77 @@ def _torch_requirement() -> str:
     return "torch==2.7.1"
 
 
+# ---------------------------------------------------------------------------
+# Build prerequisites: a C compiler (for _psfgen) and, on Linux, glibc >= 2.28
+# (the PyTorch / OpenMM wheels need it). A missing compiler is installed with
+# conda when this runs inside a conda environment; glibc cannot be installed.
+# ---------------------------------------------------------------------------
+def _glibc_version():
+    try:
+        name, ver = os.confstr("CS_GNU_LIBC_VERSION").split()
+        if name == "glibc":
+            return tuple(int(x) for x in ver.split(".")[:2])
+    except (AttributeError, ValueError, OSError):
+        pass
+    return None  # not Linux, or not glibc (e.g. musl)
+
+
+def _find_compiler():
+    cc = os.environ.get("CC", "").split()
+    for cand in (cc[:1] or []) + ["cc", "gcc", "clang"]:
+        if shutil.which(cand):
+            return cand
+    return None
+
+
+def _conda_compiler(prefix):
+    """The compiler conda put into <prefix>/bin (named like x86_64-conda-linux-gnu-gcc)."""
+    for pattern in ("*-conda-*-gcc", "*-conda-*-cc", "*-apple-darwin*-clang"):
+        found = sorted(glob.glob(os.path.join(prefix, "bin", pattern)))
+        if found:
+            return found[0]
+    return None
+
+
+def _ensure_build_prerequisites():
+    if sys.platform.startswith("linux"):
+        glibc = _glibc_version()
+        if glibc is not None and glibc < (2, 28):
+            raise SystemExit(
+                "[ribocg2all] glibc %d.%d is too old: the PyTorch and OpenMM wheels "
+                "need glibc >= 2.28 (RHEL/CentOS 8, Ubuntu 18.04 or newer). "
+                "glibc cannot be installed with conda; use a newer system or a container."
+                % glibc)
+    if _find_compiler():
+        return
+    prefix = os.environ.get("CONDA_PREFIX")
+    conda = os.environ.get("CONDA_EXE") or shutil.which("conda") or shutil.which("mamba")
+    if prefix and conda:
+        print("[ribocg2all] No C compiler found; installing one with conda "
+              "(conda install -c conda-forge c-compiler) ...", flush=True)
+        subprocess.run([conda, "install", "-y", "-p", prefix, "-c", "conda-forge",
+                        "c-compiler"], check=False)
+        found = _conda_compiler(prefix)
+        if found:
+            os.environ["CC"] = found
+            print("[ribocg2all] Using " + found, flush=True)
+            return
+    raise SystemExit(
+        "[ribocg2all] No C compiler found (needed to build the _psfgen extension).\n"
+        "  conda:          conda install -c conda-forge c-compiler\n"
+        "  Debian/Ubuntu:  sudo apt install build-essential\n"
+        "  RHEL/CentOS:    sudo yum install gcc\n"
+        "  macOS:          xcode-select --install")
+
+
+class build_ext(_build_ext):
+    def run(self):
+        _ensure_build_prerequisites()
+        super().run()
+
+
 setup(
+    cmdclass={"build_ext": build_ext},
     packages=find_packages(exclude=["psfgen_src*"]),
     ext_modules=[psfgen_ext],
     install_requires=[

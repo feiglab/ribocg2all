@@ -26,9 +26,34 @@ conda create --name ribocg2all python=3.12
 conda activate ribocg2all
 pip install -v .
 ```
-The same commands work on Linux (x86_64, aarch64; glibc 2.28 or newer) and on macOS with Apple silicon. A C compiler is needed to build the bundled psfgen extension (`gcc`, or the Xcode command line tools on macOS); `git` is not needed. `-v` shows the progress of the large downloads.
+The same commands work on Linux (x86_64, aarch64; glibc 2.28 or newer) and on macOS with Apple silicon. A C compiler is needed to build the bundled psfgen extension; if none is found, the install runs `conda install -c conda-forge c-compiler` for you (inside a conda environment), otherwise it stops with instructions. It also stops with a message on Linux with glibc older than 2.28, which conda cannot fix. `git` is not needed. `-v` shows the progress of the large downloads.
 
 On Linux x86_64, torch is installed as the CUDA 12.8 build, which supports current NVIDIA GPUs including Blackwell (RTX 50 series). DGL and SE3Transformer are no longer required: the bundled cg2all uses the PyTorch Geometric port [cg2all_pyg](https://github.com/ding-oh/cg2all-pyg) (Apache-2.0, see `cg2all/LICENSE`).
+
+**Requirements**
+
+| | |
+|---|---|
+| Python | 3.10, 3.11, 3.12 or 3.13 (3.9 or older and 3.14 are refused by pip) |
+| OS | Linux x86_64 / aarch64 with glibc 2.28 or newer (RHEL/CentOS 8, Ubuntu 18.04 or newer); macOS on Apple silicon. Intel Macs and Windows are not supported |
+| C compiler | gcc or clang; installed automatically with conda if missing |
+| GPU | Optional. Any CUDA GPU supported by CUDA 12.8 torch (Blackwell included); otherwise it runs on CPU |
+| Disk | About 10 GB for the environment, plus the model weights downloaded to `~/.ribocg2all/weights` on first use (set `RIBOCG2ALL_WEIGHTS` to change it) |
+
+The installer picks the matching torch and dependency versions for your Python version and platform automatically; it does not install Python itself.
+
+**Check the installation**
+```bash
+ribocg2all --help
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+```
+
+**Uninstall**
+```bash
+pip uninstall ribocg2all
+# or remove the whole environment
+conda deactivate && conda remove --name ribocg2all --all
+```
 
 Install everything with `pip`. On macOS, do not `conda install` numpy, scipy or openmm into the same environment: conda's copies load a second OpenMP runtime next to torch's and the program aborts with `OMP: Error #15`.
 
