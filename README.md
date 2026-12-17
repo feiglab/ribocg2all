@@ -21,7 +21,7 @@ git clone https://github.com/feiglab/ribocg2all.git
 ```
 1. If you just want to run the script, please install require package. Python 3.10 and 3.12 are supported; pick one.
 
-`pip install -v .` installs torch 2.7.1 (CUDA 12.8 on Linux) and compiles dgl from source, because the prebuilt dgl wheels do not support Blackwell GPUs such as the RTX 50 series. It needs `git`, `g++` and `make`; in a conda environment the missing ones are installed automatically (on macOS the compiler comes from `xcode-select --install`). Also, the first install takes much longer than usual (`-v` shows the progress). dgl is built in `~/.ribocg2all/dgl` unless `DGL_SRC` is set.
+`pip install -v .` installs torch 2.7.1 (the CUDA 12.8 build on Linux x86_64, which supports Blackwell GPUs such as the RTX 50 series). A C compiler is needed to build the bundled psfgen extension. DGL and SE3Transformer are no longer required: the bundled cg2all uses the PyTorch Geometric port from [ding-oh/cg2all-pyg](https://github.com/ding-oh/cg2all-pyg) (Apache-2.0, see `cg2all/LICENSE`).
 
 ### Python 3.10
 

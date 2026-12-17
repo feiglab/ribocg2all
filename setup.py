@@ -1,9 +1,8 @@
 from setuptools import setup, find_packages
 from setuptools.extension import Extension
 import ctypes
-import os
+import platform
 import re
-import subprocess
 import sys
 import pathlib
 
@@ -61,30 +60,47 @@ psfgen_ext = Extension(
 )
 
 # ---------------------------------------------------------------------------
-# dgl is compiled from source (see install_deps.sh). pip records what is
-# installed before it runs this file, so it would not notice the torch and dgl
-# installed here and could replace them. The script therefore installs all
-# dependencies, and none are declared to pip below.
+# PyPI's Linux build of torch 2.7.1 has no kernels for NVIDIA Blackwell GPUs
+# (RTX 50 series); the CUDA 12.8 build does. pip cannot be told about an extra
+# index from here, so point at that wheel directly.
 # ---------------------------------------------------------------------------
-def _install_dependencies():
-    env = dict(os.environ)
-    # Undo pip's build isolation, so that the script installs into the real
-    # environment and not into pip's temporary one.
-    for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONNOUSERSITE"):
-        env.pop(name, None)
-    path = [p for p in env.get("PATH", "").split(os.pathsep)
-            if "pip-build-env-" not in p]
-    env["PATH"] = os.pathsep.join([os.path.dirname(sys.executable)] + path)
-    env["OPENMM_REQ"] = _openmm_requirement()
-    script = pathlib.Path(__file__).resolve().parent / "install_deps.sh"
-    subprocess.check_call(["bash", str(script)], env=env)
+_CU128_WHEEL = ("https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-"
+                "{py}-{py}-manylinux_2_28_x86_64.whl")
 
 
-_install_dependencies()
+def _torch_requirement() -> str:
+    if sys.platform.startswith("linux") and platform.machine() == "x86_64":
+        py = "cp%d%d" % sys.version_info[:2]
+        if py in ("cp310", "cp312"):
+            return "torch @ " + _CU128_WHEEL.format(py=py)
+    return "torch==2.7.1"
+
 
 setup(
     packages=find_packages(exclude=["psfgen_src*"]),
     ext_modules=[psfgen_ext],
+    install_requires=[
+        _torch_requirement(),
+        "torch_geometric>=2.5,<3",
+        "e3nn>0.3.3",
+        "MDAnalysis>=2.0",
+        "numpy>=1.23,<2.0",
+        # On macOS, conda's scipy (installed along with openmm) loads a second
+        # OpenMP runtime next to torch's; the PyPI wheel does not, and the 1.15
+        # wheels fail to load on recent macOS.
+        "scipy>=1.9,<1.15; sys_platform == 'darwin'",
+        "scipy>=1.9; sys_platform != 'darwin'",
+        "biopython>=1.79",
+        "tqdm>=4.60",
+        "mdtraj>=1.9.7",
+        "pandas>=1.3",
+        "ml-collections>=0.1.0",
+        "gdown>=4.6.0",
+        "requests",
+        "mrcfile>=1.4.0",
+        _openmm_requirement(),  # arm64 macOS: conda install -c conda-forge openmm pdbfixer
+        "pdbfixer>=1.9",        # arm64 macOS: conda install -c conda-forge openmm pdbfixer
+    ],
     package_data={
         "ribocg2all": ["top_all36_na.rtf"],
         "cg2all": ["data/*"],
