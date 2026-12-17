@@ -142,6 +142,33 @@ EOF
 
   run_case "$P RNA com"        "$REPO/example/8TAA_com.pdb" --mode_na com
   run_case "$P RNA p minimize" "$REPO/example/8TAA_p.pdb"   --mode_na p --minimize
+  # Python API, exactly as shown in the README
+  local apidir="$OUT/python_api" apilog="$WORK/python_api.log"
+  mkdir -p "$apidir"
+  if (cd "$apidir" && python - >"$apilog" 2>&1 <<EOF
+from ribocg2all import run_backmapping
+run_backmapping(
+    input="$REPO/example/8TAA_com.pdb",
+    output="$apidir/output/",
+    mode_na="com",
+    mode_prot="ResidueBasedModel",
+    weights=None,
+    mode_disorder=False,
+    minimize=True,
+)
+EOF
+  ); then
+    local apipdb; apipdb="$(find "$apidir/output" -name '*.pdb' 2>/dev/null | head -1)"
+    local na; na="$(count_atoms "${apipdb:-/nonexistent}")"
+    if [ -n "$apipdb" ] && [ "$na" -gt 25 ] && ! grep -qi "nan" "$apipdb"; then
+      record "$P python API run_backmapping" PASS "$na atoms"
+    else
+      record "$P python API run_backmapping" FAIL "no valid output"; tail -8 "$apilog"
+    fi
+  else
+    record "$P python API run_backmapping" FAIL; tail -15 "$apilog"
+  fi
+
   if [ "$FULL" = 1 ]; then
     run_case "$P cocomo" "$REPO/example/cocomo2_0.pdb" --mode_na p --mode_prot CA --mode_disorder
   fi
