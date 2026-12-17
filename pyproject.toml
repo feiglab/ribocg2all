@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "ribocg2all"
 version = "0.1.0"
 description = "Coarse-grained to all-atom backmapping for nucleic acids (RNA/DNA) and proteins"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"
 # Dependencies are in setup.py: torch and openmm depend on the system.
 dynamic = ["dependencies"]
 

@@ -12,56 +12,25 @@
 # ribocg2all
 ribocg2all is a method for backmapping RNA/DNA structures — and protein–nucleic acid complexes — from Coarse-Grained models to All-Atom resolution. The pipeline is built around two modules: **CG2Martini** and **Martini2AA**. Inspired by previous studies, a low-resolution CG model is first converted to a Martini intermediate representation, which is then reconstructed into a full all-atom model by Martini2AA.
 
-For protein–nucleic acid complexes, ribocg2all integrates with [cg2all](https://github.com/huhlim/cg2all) to handle the protein component, enabling end-to-end backmapping of mixed systems in a single command.
+For protein–nucleic acid complexes, ribocg2all integrates with [cg2all](https://github.com/huhlim/cg2all) ([cg2all_pyg](https://github.com/ding-oh/cg2all-pyg)) to handle the protein component, enabling end-to-end backmapping of mixed systems in a single command.
 
 ## How to use?
 Pull this repository
 ```bash
 git clone https://github.com/feiglab/ribocg2all.git
 ```
-1. If you just want to run the script, please install require package. Python 3.10 and 3.12 are supported; pick one.
-
-`pip install -v .` installs torch 2.7.1 (the CUDA 12.8 build on Linux x86_64, which supports Blackwell GPUs such as the RTX 50 series). A C compiler is needed to build the bundled psfgen extension. DGL and SE3Transformer are no longer required: the bundled cg2all uses the PyTorch Geometric port from [ding-oh/cg2all-pyg](https://github.com/ding-oh/cg2all-pyg) (Apache-2.0, see `cg2all/LICENSE`).
-
-### Python 3.10
-
-**Linux (x86_64)**
+1. If you just want to run the script, install the package into a fresh Python environment (3.10 to 3.13):
 ```bash
 cd ribocg2all
-conda create --name ribocg2all python=3.10
+conda create --name ribocg2all python=3.12
 conda activate ribocg2all
 pip install -v .
 ```
+The same commands work on Linux (x86_64, aarch64; glibc 2.28 or newer) and on macOS with Apple silicon. A C compiler is needed to build the bundled psfgen extension (`gcc`, or the Xcode command line tools on macOS); `git` is not needed. `-v` shows the progress of the large downloads.
 
-**macOS (Apple M-chip, arm64)**
-```bash
-cd ribocg2all
-conda create --name ribocg2all python=3.10
-conda activate ribocg2all
-# openmm and pdbfixer must be installed via conda on arm64
-conda install -c conda-forge openmm pdbfixer
-pip install -v .
-```
+On Linux x86_64, torch is installed as the CUDA 12.8 build, which supports current NVIDIA GPUs including Blackwell (RTX 50 series). DGL and SE3Transformer are no longer required: the bundled cg2all uses the PyTorch Geometric port [cg2all_pyg](https://github.com/ding-oh/cg2all-pyg) (Apache-2.0, see `cg2all/LICENSE`).
 
-### Python 3.12
-
-**Linux (x86_64)**
-```bash
-cd ribocg2all
-conda create --name ribocg2all_py312 python=3.12
-conda activate ribocg2all_py312
-pip install -v .
-```
-
-**macOS (Apple M-chip, arm64)**
-```bash
-cd ribocg2all
-conda create --name ribocg2all_py312 python=3.12
-conda activate ribocg2all_py312
-# openmm and pdbfixer must be installed via conda on arm64
-conda install -c conda-forge openmm pdbfixer
-pip install -v .
-```
+Install everything with `pip`. On macOS, do not `conda install` numpy, scipy or openmm into the same environment: conda's copies load a second OpenMP runtime next to torch's and the program aborts with `OMP: Error #15`.
 
 2. Run inference with CLI
 ```bash

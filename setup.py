@@ -71,7 +71,7 @@ _CU128_WHEEL = ("https://download.pytorch.org/whl/cu128/torch-2.7.1%2Bcu128-"
 def _torch_requirement() -> str:
     if sys.platform.startswith("linux") and platform.machine() == "x86_64":
         py = "cp%d%d" % sys.version_info[:2]
-        if py in ("cp310", "cp312"):
+        if py in ("cp310", "cp311", "cp312", "cp313"):
             return "torch @ " + _CU128_WHEEL.format(py=py)
     return "torch==2.7.1"
 
@@ -83,8 +83,12 @@ setup(
         _torch_requirement(),
         "torch_geometric>=2.5,<3",
         "e3nn>0.3.3",
-        "MDAnalysis>=2.0",
-        "numpy>=1.23,<2.0",
+        # MDAnalysis 2.8+ has no aarch64 wheels for Python 3.10.
+        "MDAnalysis>=2.0,<2.8; python_version < '3.11' and platform_machine == 'aarch64'",
+        "MDAnalysis>=2.0; python_version >= '3.11' or platform_machine != 'aarch64'",
+        # No upper bound: current mdtraj and MDAnalysis need numpy 2, and without it
+        # pip falls back to old releases that have no wheels on some platforms.
+        "numpy>=1.23",
         # On macOS, conda's scipy (installed along with openmm) loads a second
         # OpenMP runtime next to torch's; the PyPI wheel does not, and the 1.15
         # wheels fail to load on recent macOS.
