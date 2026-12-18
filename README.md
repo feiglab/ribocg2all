@@ -50,7 +50,7 @@ python -c "import torch; print(torch.__version__, torch.cuda.is_available(), tor
 2. Run inference with CLI
 ```bash
 # Inference
-ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." --mode_disorder --weights "..." --minimize
+ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." --mode_disorder --weights "..." [--no_minimize]
 ```
 ```bash
  --input INPUT         Input CG PDB file or directory
@@ -69,19 +69,20 @@ ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." -
   --mode_disorder       Disorder mode for nucleic acids (default: False). When enabled, each chain is processed independently instead
                         of being concatenated into a single sequence. Same-length chains are batched in one forward pass; chains of
                         different lengths are processed one at a time.
-  --minimize            Run CHARMM energy minimisation after backmapping (default: disabled). Steps: 1000 (disorder) / 100 (other).
+  --no_minimize         Skip CHARMM energy minimisation (default: minimisation is run after backmapping). Steps: 1000 (disorder) / 100 (other).
 ```
 **Example** — `example/` contains the same DNA structure (PDB 8TAA) in every supported CG style:
 ```bash
-ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com --minimize
+ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com
 # other styles: 8TAA_c4p.pdb (c4p), 8TAA_c3p.pdb (c3p), 8TAA_p.pdb (p),
 #               8TAA_pc4pn.pdb (pc4pn), 8TAA_martini.pdb (martini)
-# --minimize runs CHARMM energy minimisation (recommended; also writes a .psf).
-#   Drop it to get the raw backmapped structure.
+# CHARMM energy minimisation runs by default (also writes a .psf).
+#   Add --no_minimize to get the raw backmapped structure without minimisation:
+ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com --no_minimize
 ```
 Protein–nucleic acid complex with disordered chains (`--mode_disorder`):
 ```bash
-ribocg2all --input example/cocomo2_0.pdb --output_path output/ --mode_na p --mode_prot CA --mode_disorder --minimize
+ribocg2all --input example/cocomo2_0.pdb --output_path output/ --mode_na p --mode_prot CA --mode_disorder
 ```
 On first use the model weights for the chosen mode are downloaded automatically (~0.5–1.4 GB per file) to `~/.ribocg2all/weights`.
 
@@ -96,7 +97,7 @@ run_backmapping(
     mode_prot="ResidueBasedModel",  # prot mode: based on CG2All
     weights=None,              # weight path（~/.ribocg2all/weights）
     mode_disorder=False,       # disorder mode
-    minimize=True,             # CHARMM energy minimisation (recommended)
+    minimize=True,             # CHARMM energy minimisation (default True; False = no minimisation)
 )
 ```
 ## Custom Training

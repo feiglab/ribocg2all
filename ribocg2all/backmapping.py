@@ -333,10 +333,13 @@ def get_parameter():
                              "When enabled, each chain is processed independently instead of being "
                              "concatenated into a single sequence. "
                              "Chains are processed one at a time.")
+    parser.add_argument("--no_minimize", action="store_false", dest="minimize",
+                        default=True,
+                        help="Skip CHARMM energy minimisation (default: minimisation is run after "
+                             "backmapping). Steps: 1000 (disorder) / 100 (complex) / 100 (simple protein or NA).")
+    # Backward compatibility: minimisation is now the default, so --minimize is a no-op.
     parser.add_argument("--minimize", action="store_true", dest="minimize",
-                        default=False,
-                        help="Run CHARMM energy minimisation after backmapping (default: disabled). "
-                             "Steps: 1000 (disorder) / 100 (complex) / 100 (simple protein or NA).")
+                        default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 
     args = parser.parse_args()
     return {
@@ -357,7 +360,7 @@ def run_backmapping(
     mode_prot: str = "ResidueBasedModel",
     weights: str | None = None,
     mode_disorder: bool = False,
-    minimize: bool = False,
+    minimize: bool = True,
 ) -> None:
     """Back-map a coarse-grained PDB (or directory of PDBs) to all-atom.
 
@@ -388,7 +391,7 @@ def run_backmapping(
         When *True*, run CHARMM energy minimisation (PSF mode, 1000
         L-BFGS steps in disorder mode, 100 otherwise) on the merged all-atom
         output using the bundled ``par_all36_na.prm`` / ``par_all36_prot.prm``
-        parameter files. Default: *False* (CLI: pass ``--minimize`` to enable).
+        parameter files. Default: *True* (CLI: pass ``--no_minimize`` to skip).
 
     Examples
     --------
