@@ -12,11 +12,12 @@ import numpy as np
 import tqdm
 
 import torch
-import dgl
+from torch.utils.data import DataLoader
 
 os.environ["OPENMM_PLUGIN_DIR"] = "/dev/null"
 import mdtraj
 
+from cg2all.lib.graph import batch_graphs, unbatch_graphs
 from cg2all.lib.libconfig import MODEL_HOME
 from cg2all.lib.libdata import (
     PredictionData,
@@ -37,6 +38,10 @@ warnings.filterwarnings("ignore")
 # ---------------------------------------------------------------------------
 # Model-type normalisation helper
 # ---------------------------------------------------------------------------
+
+def _collate_graphs(xs):
+    return batch_graphs(xs)
+
 
 _CG_MODEL_ALIASES: dict[str, str] = {
     "CalphaBasedModel": "CalphaBasedModel", "CA": "CalphaBasedModel", "ca": "CalphaBasedModel",
@@ -193,12 +198,12 @@ def run_convert(
         unitcell_angles = input_s.cg.unitcell_angles
 
     if len(input_s) > 1 and (n_proc > 1 or batch_size > 1):
-        loader = dgl.dataloading.GraphDataLoader(
-            input_s, batch_size=batch_size, num_workers=n_proc, shuffle=False
+        loader = DataLoader(
+            input_s, batch_size=batch_size, num_workers=n_proc, shuffle=False, collate_fn=_collate_graphs
         )
     else:
-        loader = dgl.dataloading.GraphDataLoader(
-            input_s, batch_size=1, num_workers=0, shuffle=False
+        loader = DataLoader(
+            input_s, batch_size=1, num_workers=0, shuffle=False, collate_fn=_collate_graphs
         )
     timing["loading_input"] = time.time() - timing["loading_input"]
 
@@ -234,14 +239,14 @@ def run_convert(
             t0 = time.time()
             with torch.no_grad():
                 R = model.forward(batch)[0]["R"].cpu().detach().numpy()
-                mask = batch.ndata["output_atom_mask"].cpu().detach().numpy()
+                mask = batch.node["output_atom_mask"].cpu().detach().numpy()
                 xyz.append(R[mask > 0.0])
             timing["forward_pass"] += time.time() - t0
             t0 = time.time()
 
         timing["writing_output"] = time.time()
         if batch_size > 1:
-            batch = dgl.unbatch(batch)[0]
+            batch = unbatch_graphs(batch)[0]
             xyz = np.concatenate(xyz, axis=0)
             xyz = xyz.reshape((n_frame0, -1, 3))
         else:
