@@ -140,15 +140,15 @@ EOF
   if ribocg2all --help >/dev/null 2>&1; then record "$P ribocg2all --help" PASS
   else record "$P ribocg2all --help" FAIL; fi
 
-  run_case "$P RNA com"        "$REPO/example/8TAA_com.pdb" --mode_na com
-  run_case "$P RNA p minimize" "$REPO/example/8TAA_p.pdb"   --mode_na p --minimize
+  run_case "$P RNA com"        "$REPO/example/dna/8TAA_com.pdb" --mode_na com
+  run_case "$P RNA p minimize" "$REPO/example/dna/8TAA_p.pdb"   --mode_na p --minimize
   # Python API, exactly as shown in the README
   local apidir="$OUT/python_api" apilog="$WORK/python_api.log"
   mkdir -p "$apidir"
   if (cd "$apidir" && python - >"$apilog" 2>&1 <<EOF
 from ribocg2all import run_backmapping
 run_backmapping(
-    input="$REPO/example/8TAA_com.pdb",
+    input="$REPO/example/dna/8TAA_com.pdb",
     output="$apidir/output/",
     mode_na="com",
     mode_prot="ResidueBasedModel",
@@ -170,7 +170,7 @@ EOF
   fi
 
   if [ "$FULL" = 1 ]; then
-    run_case "$P cocomo" "$REPO/example/cocomo2_0.pdb" --mode_na p --mode_prot CA --mode_disorder
+    run_case "$P cocomo" "$REPO/example/cocomo/cocomo2_0.pdb" --mode_na p --mode_prot CA --mode_disorder
   fi
 }
 

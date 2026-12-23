@@ -71,18 +71,20 @@ ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." -
                         different lengths are processed one at a time.
   --no_minimize         Skip CHARMM energy minimisation (default: minimisation is run after backmapping). Steps: 1000 (disorder) / 100 (other).
 ```
-**Example** — `example/` contains the same DNA structure (PDB 8TAA) in every supported CG style:
+**Example** — `example/dna/` (PDB 8TAA) and `example/rna/` (PDB 8V1I) each contain one structure in every supported CG style:
 ```bash
-ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com
-# other styles: 8TAA_c4p.pdb (c4p), 8TAA_c3p.pdb (c3p), 8TAA_p.pdb (p),
+ribocg2all --input example/dna/8TAA_com.pdb --output_path output/ --mode_na com
+# RNA:
+ribocg2all --input example/rna/8V1I_com.pdb --output_path output/ --mode_na com
+# other styles (rna/ has the same set as 8V1I_*): 8TAA_c4p.pdb (c4p), 8TAA_c3p.pdb (c3p), 8TAA_p.pdb (p),
 #               8TAA_pc4pn.pdb (pc4pn), 8TAA_martini.pdb (martini)
 # CHARMM energy minimisation runs by default (also writes a .psf).
 #   Add --no_minimize to get the raw backmapped structure without minimisation:
-ribocg2all --input example/8TAA_com.pdb --output_path output/ --mode_na com --no_minimize
+ribocg2all --input example/dna/8TAA_com.pdb --output_path output/ --mode_na com --no_minimize
 ```
 Protein–nucleic acid complex with disordered chains (`--mode_disorder`):
 ```bash
-ribocg2all --input example/cocomo2_0.pdb --output_path output/ --mode_na p --mode_prot CA --mode_disorder
+ribocg2all --input example/cocomo/cocomo2_0.pdb --output_path output/ --mode_na p --mode_prot CA --mode_disorder
 ```
 On first use the model weights for the chosen mode are downloaded automatically (~0.5–1.4 GB per file) to `~/.ribocg2all/weights`.
 
@@ -91,7 +93,7 @@ On first use the model weights for the chosen mode are downloaded automatically 
 from ribocg2all import run_backmapping
 
 run_backmapping(
-    input="example/8TAA_com.pdb",  # input path
+    input="example/dna/8TAA_com.pdb",  # input path
     output="output/",          # output path
     mode_na="com",             # NA mode：martini, com, c4p, pc4pn, p, c3p
     mode_prot="ResidueBasedModel",  # prot mode: based on CG2All
