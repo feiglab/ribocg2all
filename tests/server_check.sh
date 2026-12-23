@@ -79,7 +79,7 @@ run_case() {  # run_case NAME INPUT ARGS...
   ribocg2all --input "$input" --output_path "$od/" "$@" >"$log" 2>&1; rc=$?
   if [ $rc -eq 0 ]; then
     local pdb n_in n_out
-    pdb="$(find "$od" -name '*.pdb' | head -1)"
+    pdb="$(find "$od" -name '*_AA.pdb' | head -1)"
     n_in="$(count_atoms "$input")"; n_out="$(count_atoms "${pdb:-/nonexistent}")"
     if [ -n "$pdb" ] && [ "$n_out" -gt "$n_in" ] && ! grep -qi "nan" "$pdb"; then
       record "$name" PASS "$n_in -> $n_out atoms, $((SECONDS - t0)) s"
@@ -140,15 +140,17 @@ EOF
   if ribocg2all --help >/dev/null 2>&1; then record "$P ribocg2all --help" PASS
   else record "$P ribocg2all --help" FAIL; fi
 
-  run_case "$P RNA com"        "$REPO/example/8TAA_com.pdb" --mode_na com
-  run_case "$P RNA p minimize" "$REPO/example/8TAA_p.pdb"   --mode_na p --minimize
+  run_case "$P RNA com"        "$REPO/example/rna/8V1I_com.pdb" --mode_na com
+  run_case "$P RNA p minimize" "$REPO/example/rna/8V1I_p.pdb"   --mode_na p --minimize
+  run_case "$P DNA com"        "$REPO/example/dna/8TAA_com.pdb" --mode_na com
+  run_case "$P DNA p minimize" "$REPO/example/dna/8TAA_p.pdb"   --mode_na p --minimize
   # Python API, exactly as shown in the README
   local apidir="$OUT/python_api" apilog="$WORK/python_api.log"
   mkdir -p "$apidir"
   if (cd "$apidir" && python - >"$apilog" 2>&1 <<EOF
 from ribocg2all import run_backmapping
 run_backmapping(
-    input="$REPO/example/8TAA_com.pdb",
+    input="$REPO/example/dna/8TAA_com.pdb",
     output="$apidir/output/",
     mode_na="com",
     mode_prot="ResidueBasedModel",
@@ -158,7 +160,7 @@ run_backmapping(
 )
 EOF
   ); then
-    local apipdb; apipdb="$(find "$apidir/output" -name '*.pdb' 2>/dev/null | head -1)"
+    local apipdb; apipdb="$(find "$apidir/output" -name '*_AA.pdb' 2>/dev/null | head -1)"
     local na; na="$(count_atoms "${apipdb:-/nonexistent}")"
     if [ -n "$apipdb" ] && [ "$na" -gt 25 ] && ! grep -qi "nan" "$apipdb"; then
       record "$P python API run_backmapping" PASS "$na atoms"
@@ -170,7 +172,7 @@ EOF
   fi
 
   if [ "$FULL" = 1 ]; then
-    run_case "$P cocomo" "$REPO/example/cocomo2_0.pdb" --mode_na p --mode_prot CA --mode_disorder
+    run_case "$P cocomo" "$REPO/example/cocomo/cocomo2_0.pdb" --mode_na p --mode_prot CA --mode_disorder
   fi
 }
 
