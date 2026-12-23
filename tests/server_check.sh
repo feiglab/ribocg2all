@@ -79,7 +79,7 @@ run_case() {  # run_case NAME INPUT ARGS...
   ribocg2all --input "$input" --output_path "$od/" "$@" >"$log" 2>&1; rc=$?
   if [ $rc -eq 0 ]; then
     local pdb n_in n_out
-    pdb="$(find "$od" -name '*.pdb' | head -1)"
+    pdb="$(find "$od" -name '*_AA.pdb' | head -1)"
     n_in="$(count_atoms "$input")"; n_out="$(count_atoms "${pdb:-/nonexistent}")"
     if [ -n "$pdb" ] && [ "$n_out" -gt "$n_in" ] && ! grep -qi "nan" "$pdb"; then
       record "$name" PASS "$n_in -> $n_out atoms, $((SECONDS - t0)) s"
@@ -160,7 +160,7 @@ run_backmapping(
 )
 EOF
   ); then
-    local apipdb; apipdb="$(find "$apidir/output" -name '*.pdb' 2>/dev/null | head -1)"
+    local apipdb; apipdb="$(find "$apidir/output" -name '*_AA.pdb' 2>/dev/null | head -1)"
     local na; na="$(count_atoms "${apipdb:-/nonexistent}")"
     if [ -n "$apipdb" ] && [ "$na" -gt 25 ] && ! grep -qi "nan" "$apipdb"; then
       record "$P python API run_backmapping" PASS "$na atoms"

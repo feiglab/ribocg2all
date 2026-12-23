@@ -79,7 +79,9 @@ ribocg2all --input example/dna/8TAA_com.pdb --output_path output/ --mode_na com
 ribocg2all --input example/rna/8V1I_com.pdb --output_path output/ --mode_na com
 # other styles (rna/ has the same set as 8V1I_*): 8TAA_c4p.pdb (c4p), 8TAA_c3p.pdb (c3p), 8TAA_p.pdb (p),
 #               8TAA_pc4pn.pdb (pc4pn), 8TAA_martini.pdb (martini)
-# CHARMM energy minimisation runs by default (also writes a .psf).
+# Output: <name>_AA.pdb is the all-atom structure; <name>_cg.pdb (NA only, non-disorder) is the
+#   intermediate Martini model.
+# CHARMM energy minimisation runs by default (also writes <name>_AA.psf).
 #   Add --no_minimize to get the raw backmapped structure without minimisation:
 ribocg2all --input example/dna/8TAA_com.pdb --output_path output/ --mode_na com --no_minimize
 ```

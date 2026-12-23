@@ -463,10 +463,9 @@ def run_backmapping(
     # ── Process each file ─────────────────────────────────────────────────────
     for input_path in input_name_path:
         try:
-            base         = Path(input_path).name
-            stem         = base.replace(".pdb", "")
+            stem         = Path(input_path).name.replace(".pdb", "")
             output_cg    = output_name + stem + "_cg.pdb"
-            output_final = output_name + base
+            output_final = output_name + stem + "_AA.pdb"
 
             # Auto-detect whether the file contains protein, NA, or both
             protein_segs, na_segs = _detect_segments(input_path)
