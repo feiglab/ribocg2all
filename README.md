@@ -73,6 +73,7 @@ ribocg2all --input "..." --output_path "..." --mode_na "..." --mode_prot "..." -
 ```
 **Example** — `example/dna/` (PDB 8TAA) and `example/rna/` (PDB 8V1I) each contain one structure in every supported CG style:
 ```bash
+# DNA:
 ribocg2all --input example/dna/8TAA_com.pdb --output_path output/ --mode_na com
 # RNA:
 ribocg2all --input example/rna/8V1I_com.pdb --output_path output/ --mode_na com
@@ -93,7 +94,7 @@ On first use the model weights for the chosen mode are downloaded automatically 
 from ribocg2all import run_backmapping
 
 run_backmapping(
-    input="example/dna/8TAA_com.pdb",  # input path
+    input="example/dna/8TAA_com.pdb",  # input path (DNA; RNA: example/rna/8V1I_com.pdb)
     output="output/",          # output path
     mode_na="com",             # NA mode：martini, com, c4p, pc4pn, p, c3p
     mode_prot="ResidueBasedModel",  # prot mode: based on CG2All
