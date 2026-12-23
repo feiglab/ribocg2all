@@ -142,6 +142,8 @@ EOF
 
   run_case "$P RNA com"        "$REPO/example/rna/8V1I_com.pdb" --mode_na com
   run_case "$P RNA p minimize" "$REPO/example/rna/8V1I_p.pdb"   --mode_na p --minimize
+  run_case "$P DNA com"        "$REPO/example/dna/8TAA_com.pdb" --mode_na com
+  run_case "$P DNA p minimize" "$REPO/example/dna/8TAA_p.pdb"   --mode_na p --minimize
   # Python API, exactly as shown in the README
   local apidir="$OUT/python_api" apilog="$WORK/python_api.log"
   mkdir -p "$apidir"
